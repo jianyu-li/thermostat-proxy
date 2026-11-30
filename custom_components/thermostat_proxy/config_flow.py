@@ -7,6 +7,7 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant import config_entries
+from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv, selector
@@ -554,13 +555,15 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: config_entries.ConfigEntry):
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> CustomThermostatOptionsFlowHandler:
         """Get the options flow for this handler."""
         return CustomThermostatOptionsFlowHandler(config_entry)
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}
-        self._sensors: list[dict[str, str]] = []
+        self._sensors: list[dict[str, str | None]] = []
         self._default_sensor: str | None = None
         self._physical_sensor_name: str = PHYSICAL_SENSOR_NAME
         self._physical_temperature_sensor: str | None = None
@@ -580,7 +583,44 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._reconfigure_entry: config_entries.ConfigEntry | None = None
         self._replace_target: str | None = None
 
-    async def async_step_user(self, user_input: dict[str, Any] | None = None):
+    def _apply_runtime_settings(self, settings: dict[str, Any]) -> None:
+        """Copy runtime settings mapping onto flow instance attributes."""
+        self._physical_temperature_sensor = settings[CONF_PHYSICAL_TEMPERATURE_SENSOR]
+        self._cooldown_period = settings[CONF_COOLDOWN_PERIOD]
+        self._fallback_timeout = settings[CONF_FALLBACK_TIMEOUT]
+        self._min_temp = settings[CONF_MIN_TEMP]
+        self._max_temp = settings[CONF_MAX_TEMP]
+        self._max_sync_offset = settings[CONF_MAX_SYNC_OFFSET]
+        self._disable_auto_switch = settings[CONF_DISABLE_AUTO_SWITCH]
+        self._preserve_virtual_target = settings[CONF_PRESERVE_VIRTUAL_TARGET]
+        self._sensor_change_threshold = settings[CONF_SENSOR_CHANGE_THRESHOLD]
+        self._max_humidity_overcool = settings[CONF_MAX_HUMIDITY_OVERCOOL]
+        self._default_target_humidity = settings[CONF_DEFAULT_TARGET_HUMIDITY]
+        self._min_dual_temp_spread = settings[CONF_MIN_DUAL_TEMP_SPREAD]
+        self._overdrive_offset = settings[CONF_OVERDRIVE_OFFSET]
+        self._use_last_active_sensor = settings[CONF_USE_LAST_ACTIVE_SENSOR]
+
+    def _get_runtime_settings(self) -> dict[str, Any]:
+        """Return current runtime settings as a dictionary for schema rendering."""
+        return {
+            CONF_PHYSICAL_TEMPERATURE_SENSOR: self._physical_temperature_sensor,
+            CONF_COOLDOWN_PERIOD: self._cooldown_period,
+            CONF_FALLBACK_TIMEOUT: self._fallback_timeout,
+            CONF_MIN_TEMP: self._min_temp,
+            CONF_MAX_TEMP: self._max_temp,
+            CONF_MAX_SYNC_OFFSET: self._max_sync_offset,
+            CONF_DISABLE_AUTO_SWITCH: self._disable_auto_switch,
+            CONF_PRESERVE_VIRTUAL_TARGET: self._preserve_virtual_target,
+            CONF_SENSOR_CHANGE_THRESHOLD: self._sensor_change_threshold,
+            CONF_MAX_HUMIDITY_OVERCOOL: self._max_humidity_overcool,
+            CONF_DEFAULT_TARGET_HUMIDITY: self._default_target_humidity,
+            CONF_MIN_DUAL_TEMP_SPREAD: self._min_dual_temp_spread,
+            CONF_OVERDRIVE_OFFSET: self._overdrive_offset,
+        }
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             name = user_input[CONF_NAME].strip()
@@ -618,7 +658,9 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None):
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         entry_id = self.context.get("entry_id")
         entry = self.hass.config_entries.async_get_entry(entry_id) if entry_id else None
         if entry is None:
@@ -644,21 +686,8 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_PHYSICAL_SENSOR_NAME, PHYSICAL_SENSOR_NAME
         )
         settings = _extract_entry_runtime_settings(entry)
-        self._physical_temperature_sensor = settings[CONF_PHYSICAL_TEMPERATURE_SENSOR]
         self._default_sensor = settings[CONF_DEFAULT_SENSOR]
-        self._use_last_active_sensor = settings[CONF_USE_LAST_ACTIVE_SENSOR]
-        self._cooldown_period = settings[CONF_COOLDOWN_PERIOD]
-        self._fallback_timeout = settings[CONF_FALLBACK_TIMEOUT]
-        self._min_temp = settings[CONF_MIN_TEMP]
-        self._max_temp = settings[CONF_MAX_TEMP]
-        self._max_sync_offset = settings[CONF_MAX_SYNC_OFFSET]
-        self._disable_auto_switch = settings[CONF_DISABLE_AUTO_SWITCH]
-        self._preserve_virtual_target = settings[CONF_PRESERVE_VIRTUAL_TARGET]
-        self._sensor_change_threshold = settings[CONF_SENSOR_CHANGE_THRESHOLD]
-        self._max_humidity_overcool = settings[CONF_MAX_HUMIDITY_OVERCOOL]
-        self._default_target_humidity = settings[CONF_DEFAULT_TARGET_HUMIDITY]
-        self._min_dual_temp_spread = settings[CONF_MIN_DUAL_TEMP_SPREAD]
-        self._overdrive_offset = settings[CONF_OVERDRIVE_OFFSET]
+        self._apply_runtime_settings(settings)
 
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -687,7 +716,9 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_manage_sensors(self, user_input: dict[str, Any] | None = None):
+    async def async_step_manage_sensors(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             action = user_input[CONF_ACTION]
@@ -732,7 +763,9 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={"sensor_list": sensor_list},
         )
 
-    async def async_step_sensors(self, user_input: dict[str, Any] | None = None):
+    async def async_step_sensors(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             sensor_name = user_input[CONF_SENSOR_NAME].strip()
@@ -779,7 +812,9 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_remove_sensor(self, user_input: dict[str, Any] | None = None):
+    async def async_step_remove_sensor(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         if not self._sensors:
             return await self.async_step_manage_sensors()
 
@@ -813,7 +848,9 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_replace_sensor(self, user_input: dict[str, Any] | None = None):
+    async def async_step_replace_sensor(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         if not self._sensors:
             return await self.async_step_manage_sensors()
 
@@ -843,7 +880,7 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_replace_sensor_details(
         self, user_input: dict[str, Any] | None = None
-    ):
+    ) -> ConfigFlowResult:
         target = self._replace_target
         if target is None:
             return await self.async_step_replace_sensor()
@@ -911,7 +948,9 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_finalize(self, user_input: dict[str, Any] | None = None):
+    async def async_step_finalize(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if not self._sensors:
             errors["base"] = "no_sensors"
@@ -963,32 +1002,7 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         else runtime_data.get(CONF_DEFAULT_SENSOR)
                     )
                     self._physical_sensor_name = physical_sensor_name
-                    self._physical_temperature_sensor = runtime_data[
-                        CONF_PHYSICAL_TEMPERATURE_SENSOR
-                    ]
-                    self._cooldown_period = runtime_data[CONF_COOLDOWN_PERIOD]
-                    self._fallback_timeout = runtime_data[CONF_FALLBACK_TIMEOUT]
-                    self._min_temp = runtime_data[CONF_MIN_TEMP]
-                    self._max_temp = runtime_data[CONF_MAX_TEMP]
-                    self._max_sync_offset = runtime_data[CONF_MAX_SYNC_OFFSET]
-                    self._disable_auto_switch = runtime_data[CONF_DISABLE_AUTO_SWITCH]
-                    self._preserve_virtual_target = runtime_data[
-                        CONF_PRESERVE_VIRTUAL_TARGET
-                    ]
-                    self._sensor_change_threshold = runtime_data[
-                        CONF_SENSOR_CHANGE_THRESHOLD
-                    ]
-                    self._max_humidity_overcool = runtime_data[
-                        CONF_MAX_HUMIDITY_OVERCOOL
-                    ]
-                    self._default_target_humidity = runtime_data[
-                        CONF_DEFAULT_TARGET_HUMIDITY
-                    ]
-                    self._min_dual_temp_spread = runtime_data[CONF_MIN_DUAL_TEMP_SPREAD]
-                    self._overdrive_offset = runtime_data[CONF_OVERDRIVE_OFFSET]
-                    self._use_last_active_sensor = runtime_data[
-                        CONF_USE_LAST_ACTIVE_SENSOR
-                    ]
+                    self._apply_runtime_settings(runtime_data)
 
                     data = {
                         **self._data,
@@ -1015,21 +1029,7 @@ class CustomThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         title=self._data[CONF_NAME], data=data
                     )
 
-        current_settings = {
-            CONF_PHYSICAL_TEMPERATURE_SENSOR: self._physical_temperature_sensor,
-            CONF_COOLDOWN_PERIOD: self._cooldown_period,
-            CONF_FALLBACK_TIMEOUT: self._fallback_timeout,
-            CONF_MIN_TEMP: self._min_temp,
-            CONF_MAX_TEMP: self._max_temp,
-            CONF_MAX_SYNC_OFFSET: self._max_sync_offset,
-            CONF_DISABLE_AUTO_SWITCH: self._disable_auto_switch,
-            CONF_PRESERVE_VIRTUAL_TARGET: self._preserve_virtual_target,
-            CONF_SENSOR_CHANGE_THRESHOLD: self._sensor_change_threshold,
-            CONF_MAX_HUMIDITY_OVERCOOL: self._max_humidity_overcool,
-            CONF_DEFAULT_TARGET_HUMIDITY: self._default_target_humidity,
-            CONF_MIN_DUAL_TEMP_SPREAD: self._min_dual_temp_spread,
-            CONF_OVERDRIVE_OFFSET: self._overdrive_offset,
-        }
+        current_settings = self._get_runtime_settings()
 
         default_sensor = (
             user_input.get(CONF_DEFAULT_SENSOR)
@@ -1083,7 +1083,9 @@ class CustomThermostatOptionsFlowHandler(config_entries.OptionsFlow):
         """Initialize options flow."""
         pass
 
-    async def async_step_init(self, user_input: dict[str, Any] | None = None):
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         sensors = self.config_entry.data.get(CONF_SENSORS, [])
         sensor_names = [sensor[CONF_SENSOR_NAME] for sensor in sensors]
         remote_entity_ids = [

@@ -525,3 +525,28 @@ async def test_target_temperature_step_property_fallback(hass):
 
     proxy._temperature_unit = "°C"
     assert proxy.target_temperature_step == 0.1
+
+
+@pytest.mark.asyncio
+async def test_dual_realign_deduplicates_partial_and_high_only_pending_requests(hass):
+    """Pending request dedup suppresses writes when low matches and high is pending or high-only."""
+    proxy = create_dual_proxy(hass)
+    proxy._sensor_states["sensor.remote"] = State("sensor.remote", "20.0")
+    proxy._virtual_target_temperature_low = 18.0
+    proxy._virtual_target_temperature_high = 25.0
+    proxy._record_real_target_request(25.0)
+
+    await proxy._async_realign_dual_targets(20.0, 20.0)
+    assert not hass.services.async_call.called
+
+    proxy._virtual_target_temperature_low = None
+    await proxy._async_realign_dual_targets(20.0, 20.0)
+    assert not hass.services.async_call.called
+
+
+@pytest.mark.asyncio
+async def test_set_dual_temperature_invalid_values_skips_service_calls(hass):
+    """Non-numeric dual setpoints warn and abort without logging or writing."""
+    proxy = create_dual_proxy(hass)
+    await proxy.async_set_temperature(target_temp_low="bad", target_temp_high="invalid")
+    assert not hass.services.async_call.called

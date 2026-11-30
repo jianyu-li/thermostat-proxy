@@ -1,5 +1,8 @@
 """Tests for the Thermostat Proxy climate platform."""
 
+import logging
+from unittest.mock import MagicMock
+
 import pytest
 
 from custom_components.thermostat_proxy.climate import CustomThermostatEntity
@@ -264,3 +267,94 @@ async def test_async_entity_id_changed(hass):
     proxy.entity_id = "climate.test_proxy_new"
     # Should run without error whether or not super() implements it
     proxy.async_entity_id_changed("climate.test_proxy_old")
+
+
+@pytest.mark.asyncio
+async def test_zero_celsius_sensor_preserved_by_numeric_fallbacks(hass):
+    """0.0°C temperature and 0% humidity readings must not fall back via falsy 'or'."""
+    proxy = create_proxy(
+        hass,
+        sensors=[
+            {
+                "name": "Sensor 1",
+                "entity_id": "sensor.1",
+                "humidity_entity_id": "sensor.hum1",
+            }
+        ],
+    )
+    proxy._sensor_states["sensor.1"] = State("sensor.1", "0.0")
+    proxy._sensor_humidity_states["sensor.hum1"] = State("sensor.hum1", "0")
+    proxy._real_state = State(
+        "climate.real",
+        HVACMode.HEAT,
+        {"current_temperature": 20.0, "current_humidity": 55.0},
+    )
+
+    assert proxy.native_current_temperature == 0.0
+    assert proxy.current_humidity == 0.0
+
+
+@pytest.mark.asyncio
+async def test_overdrive_logs_once_and_resets_on_temporary_fallback(hass, caplog):
+    """Temperature overdrive logs INFO once on entry and resets on fallback."""
+    proxy = create_proxy(hass, target_temp_step=0.1)
+    proxy._virtual_target_temperature = 22.0
+    proxy._sensor_states["sensor.1"] = State("sensor.1", "20.0")
+    proxy._real_state = State(
+        "climate.real",
+        HVACMode.HEAT,
+        {
+            "current_temperature": 22.0,
+            "temperature": 22.0,
+            "target_temp_step": 0.1,
+            "hvac_action": "idle",
+        },
+    )
+    proxy.async_write_ha_state = MagicMock()
+    proxy._schedule_target_realign = MagicMock()
+
+    with caplog.at_level(logging.INFO):
+        active1, _ = proxy._evaluate_single_target_overdrive(20.0)
+        active2, _ = proxy._evaluate_single_target_overdrive(20.0)
+
+    assert active1 is True
+    assert active2 is True
+    overdrive_logs = [
+        rec for rec in caplog.records if "Overdrive active:" in rec.message
+    ]
+    assert len(overdrive_logs) == 1
+
+    proxy._active_overdrive_humidity = True
+    event = MagicMock()
+    event.data = {
+        "entity_id": "sensor.1",
+        "new_state": State("sensor.1", "unavailable"),
+    }
+    proxy._async_handle_sensor_state_event(event)
+
+    assert proxy._active_overdrive_heat is False
+    assert proxy._active_overdrive_cool is False
+    assert proxy._active_overdrive_humidity is False
+
+
+@pytest.mark.asyncio
+async def test_set_hvac_mode_off_cancels_cooldown_and_invalid_preset_preserves_state(
+    hass,
+):
+    """HVACMode.OFF cancels cooldown timer and invalid preset preserves overdrive state."""
+    proxy = create_proxy(hass)
+    unsub = MagicMock()
+    proxy._cooldown_timer_unsub = unsub
+
+    await proxy.async_set_hvac_mode(HVACMode.OFF)
+
+    unsub.assert_called_once()
+    assert proxy._cooldown_timer_unsub is None
+
+    proxy._active_overdrive_heat = True
+    proxy._last_commanded_real_target = 25.0
+    with pytest.raises(ValueError, match="Unknown preset"):
+        await proxy.async_set_preset_mode("Does Not Exist")
+
+    assert proxy._active_overdrive_heat is True
+    assert proxy._last_commanded_real_target == 25.0
