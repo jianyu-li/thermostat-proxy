@@ -10,7 +10,7 @@ import datetime
 import logging
 import math
 import time
-from typing import Any
+from typing import Any, Final
 
 import voluptuous as vol
 
@@ -44,6 +44,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_ENTITY_ID,
     ATTR_TEMPERATURE,
+    ATTR_UNIT_OF_MEASUREMENT,
     CONF_NAME,
     PRECISION_TENTHS,
     PRECISION_WHOLE,
@@ -51,12 +52,20 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     UnitOfTemperature,
 )
-from homeassistant.core import CoreState, HomeAssistant, State, callback
+from homeassistant.core import (
+    CoreState,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
+from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
     ATTR_ACTIVE_HUMIDITY_SENSOR,
@@ -73,6 +82,7 @@ from .const import (
     CONF_DEFAULT_SENSOR,
     CONF_DEFAULT_TARGET_HUMIDITY,
     CONF_DISABLE_AUTO_SWITCH,
+    CONF_FALLBACK_TIMEOUT,
     CONF_MAX_HUMIDITY_OVERCOOL,
     CONF_MAX_SYNC_OFFSET,
     CONF_MAX_TEMP,
@@ -81,6 +91,7 @@ from .const import (
     CONF_OVERDRIVE_OFFSET,
     CONF_PHYSICAL_SENSOR_NAME,
     CONF_PHYSICAL_TARGET_CHANGE_BEHAVIOR,
+    CONF_PHYSICAL_TEMPERATURE_SENSOR,
     CONF_PRESERVE_VIRTUAL_TARGET,
     CONF_SENSOR_CHANGE_THRESHOLD,
     CONF_SENSOR_ENTITY_ID,
@@ -92,6 +103,7 @@ from .const import (
     CONF_USE_LAST_ACTIVE_SENSOR,
     DEFAULT_COOLDOWN_PERIOD,
     DEFAULT_DISABLE_AUTO_SWITCH,
+    DEFAULT_FALLBACK_TIMEOUT,
     DEFAULT_HUMIDITY_DEADBAND,
     DEFAULT_MAX_HUMIDITY_OVERCOOL,
     DEFAULT_MIN_DUAL_TEMP_SPREAD_CELSIUS,
@@ -101,6 +113,7 @@ from .const import (
     DEFAULT_PRESERVE_VIRTUAL_TARGET,
     DEFAULT_SENSOR_CHANGE_THRESHOLD,
     DEFAULT_TARGET_HUMIDITY,
+    MAX_FALLBACK_TIMEOUT_MINUTES,
     MAX_TARGET_HUMIDITY,
     MIN_TARGET_HUMIDITY,
     OVERDRIVE_ADJUSTMENT_COOL,
@@ -136,6 +149,11 @@ POST_WRITE_GRACE_PERIOD = 45.0  # Seconds to ignore external changes after a wri
 REALIGN_TARGET_TOLERANCE = (
     0.1  # Tolerance for "already at target" checks during realignment
 )
+REAL_ROUNDING_HYSTERESIS_FRACTION = (
+    0.25  # Extra fraction of step required to flip target on real-only jitter
+)
+OVERDRIVE_IDLE_ACTIONS = (HVACAction.IDLE, HVACAction.FAN)
+_UNSET: Final = object()
 
 # Attributes supplied by ClimateEntity itself that must NOT be overridden by
 # forwarding the physical thermostat's attributes, otherwise the front-end sees
@@ -187,9 +205,16 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Optional(CONF_UNIQUE_ID): cv.string,
         vol.Optional(CONF_DEFAULT_SENSOR): cv.string,
         vol.Optional(CONF_PHYSICAL_SENSOR_NAME): cv.string,
+        vol.Optional(CONF_PHYSICAL_TEMPERATURE_SENSOR): vol.Any(
+            cv.entity_domain("sensor"), None
+        ),
         vol.Optional(CONF_USE_LAST_ACTIVE_SENSOR, default=False): cv.boolean,
         vol.Optional(CONF_COOLDOWN_PERIOD, default=DEFAULT_COOLDOWN_PERIOD): vol.All(
             cv.time_period, cv.positive_timedelta
+        ),
+        vol.Optional(CONF_FALLBACK_TIMEOUT, default=DEFAULT_FALLBACK_TIMEOUT): vol.All(
+            vol.Coerce(int),
+            vol.Range(min=0, max=MAX_FALLBACK_TIMEOUT_MINUTES),
         ),
         vol.Optional(CONF_MIN_TEMP): vol.Coerce(float),
         vol.Optional(CONF_MAX_TEMP): vol.Coerce(float),
@@ -319,6 +344,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         physical_sensor_name: str | None,
         use_last_active_sensor: bool,
         cooldown_period: float | int | datetime.timedelta = 0,
+        fallback_timeout: float | int = DEFAULT_FALLBACK_TIMEOUT,
         user_min_temp: float | None = None,
         user_max_temp: float | None = None,
         max_sync_offset: float | None = None,
@@ -329,16 +355,20 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         default_target_humidity: int = DEFAULT_TARGET_HUMIDITY,
         min_dual_temp_spread: float | None = None,
         overdrive_offset: float = DEFAULT_OVERDRIVE_OFFSET,
+        physical_temperature_sensor: str | None = None,
     ) -> None:
         self.hass = hass
         if isinstance(cooldown_period, (int, float)):
             self._cooldown_period = float(cooldown_period)
         else:
             self._cooldown_period = cooldown_period.total_seconds()
+        self._fallback_timeout_seconds: float = max(0.0, float(fallback_timeout) * 60.0)
+        self._fallback_timer_unsub: Callable[[], None] | None = None
         self._last_real_write_time = 0.0
         self._attr_name = name
         self._attr_unique_id = unique_id
         self._real_entity_id = real_thermostat
+        self._physical_temperature_sensor_entity_id = physical_temperature_sensor
         self._physical_sensor_name = physical_sensor_name or PHYSICAL_SENSOR_NAME
         base_sensors: list[SensorConfig] = [
             SensorConfig(
@@ -404,6 +434,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         self._sensor_realign_task: asyncio.Task | None = None
         self._realign_trigger_source: str | None = None
         self._cooldown_timer_unsub: Callable[[], None] | None = None
+        self._pending_cooldown_trigger_source: str | None = None
         self._sensor_precisions: dict[str, float] = {}
         self._active_overdrive_heat: bool = False
         self._active_overdrive_cool: bool = False
@@ -421,6 +452,8 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         self._last_commanded_real_target_high: float | None = None
         self._last_snapped_real_target_low: float | None = None
         self._last_snapped_real_target_high: float | None = None
+        self._awaiting_fallback_recovery: bool = False
+        self._fallback_recovery_grace_until: float = 0.0
 
     def _log_debug(self, msg: str, *args: Any) -> None:
         """Log diagnostic information."""
@@ -450,6 +483,14 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                     self.hass.states.get(sensor.humidity_entity_id)
                 )
         self._temperature_unit = self._discover_temperature_unit()
+        if self._physical_temperature_sensor_entity_id:
+            phys_state = self.hass.states.get(
+                self._physical_temperature_sensor_entity_id
+            )
+            self._sensor_precisions[self._physical_temperature_sensor_entity_id] = (
+                self._infer_sensor_precision(phys_state)
+            )
+            self._get_real_current_temperature()
         if self._last_real_target_temp is None:
             self._last_real_target_temp = self._get_real_target_temperature()
         if self._last_real_target_temp_low is None:
@@ -458,16 +499,19 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             self._last_real_target_temp_high = self._get_real_target_temperature_high()
 
         if self._virtual_target_temperature is None:
-            self._virtual_target_temperature = self._apply_target_constraints(
-                self._get_real_target_temperature()
-                or self._get_active_sensor_temperature()
-                or self._get_real_current_temperature()
-            )
+            seed_temp = self._get_real_target_temperature()
+            if seed_temp is None:
+                seed_temp = self._get_active_sensor_temperature()
+            if seed_temp is None:
+                seed_temp = self._get_real_current_temperature()
+            self._virtual_target_temperature = self._apply_target_constraints(seed_temp)
         if self._virtual_target_humidity is None:
             self._virtual_target_humidity = self._default_target_humidity
         self._initialize_missing_virtual_range_targets()
         self._enforce_hvac_mode_restrictions()
         await self._async_subscribe_to_states()
+        if self._is_in_sensor_fallback():
+            self._schedule_fallback_timer()
 
     def _initialize_missing_virtual_range_targets(self) -> None:
         """Seed missing endpoints without replacing established virtual targets."""
@@ -494,6 +538,15 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 self._async_handle_real_state_event,
             )
         )
+
+        if self._physical_temperature_sensor_entity_id:
+            self._unsub_listeners.append(
+                async_track_state_change_event(
+                    self.hass,
+                    [self._physical_temperature_sensor_entity_id],
+                    self._async_handle_physical_temperature_event,
+                )
+            )
 
         sensor_entity_ids = [
             sensor.entity_id
@@ -528,9 +581,8 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         await super().async_will_remove_from_hass()
         if self._sensor_realign_task and not self._sensor_realign_task.done():
             self._sensor_realign_task.cancel()
-        if self._cooldown_timer_unsub:
-            self._cooldown_timer_unsub()
-            self._cooldown_timer_unsub = None
+        self._cancel_cooldown_timer()
+        self._cancel_fallback_timer()
         while self._unsub_listeners:
             unsubscribe = self._unsub_listeners.pop()
             unsubscribe()
@@ -565,20 +617,11 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 self._physical_sensor_name,
             )
             self._selected_sensor_name = self._physical_sensor_name
-
-            async def _log_fallback() -> None:
-                await self.hass.services.async_call(
-                    LOGBOOK_DOMAIN,
-                    LOGBOOK_SERVICE_LOG,
-                    {
-                        "name": self.name,
-                        "entity_id": self.entity_id,
-                        "message": f"Automatically reverted to '{self._physical_sensor_name}' because '{hvac_mode_str}' mode does not support remote sensors",
-                    },
-                    blocking=False,
-                )
-
-            self.hass.async_create_task(_log_fallback())
+            self._reset_fallback_recovery_state()
+            self._cancel_fallback_timer()
+            self._schedule_logbook(
+                f"Automatically reverted to '{self._physical_sensor_name}' because '{hvac_mode_str}' mode does not support remote sensors"
+            )
 
     def _sync_virtual_targets_on_mode_transition(
         self, old_mode_str: str, new_mode_str: str
@@ -626,7 +669,9 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 self._virtual_target_temperature_low = self._virtual_target_temperature
 
     @callback
-    def _async_handle_real_state_event(self, event) -> None:
+    def _async_handle_real_state_event(
+        self, event: Event[EventStateChangedData]
+    ) -> None:
         """Handle updates to the linked thermostat."""
 
         old_state: State | None = event.data.get("old_state")
@@ -650,6 +695,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         if mode_changed:
             self._reset_overdrive_state()
             self._reset_commanded_targets()
+            self._reset_fallback_recovery_state()
 
         # Handle mode transition target sync between dual and single setpoint modes
         if mode_changed and old_state is not None:
@@ -663,6 +709,10 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
         self._temperature_unit = self._discover_temperature_unit()
         real_target = self._get_real_target_temperature()
+        if self._virtual_target_temperature is None and real_target is not None:
+            self._virtual_target_temperature = self._apply_target_constraints(
+                real_target
+            )
 
         # Check if the device just became available, switched from Off, or changed HVAC mode
         was_not_controlling = old_state is None or old_state.state in (
@@ -679,16 +729,18 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         )
 
         if real_target is not None:
-            previous_real_target = self._last_real_target_temp
+            # Compare reported state transitions, not an optimistic command value.
+            previous_real_target = (
+                old_real_target
+                if old_real_target is not None
+                else self._last_real_target_temp
+            )
             self._last_real_target_temp = real_target
             strict_tolerance = self._pending_request_tolerance()
 
             # 75% of step size accounts for rounding drift without swallowing real changes
             step_size = self.target_temperature_step or 0
-            loose_tolerance = max(
-                PENDING_REQUEST_TOLERANCE_MAX,
-                step_size * 0.75,
-            )
+            loose_tolerance = self._loose_request_tolerance()
             abs_tol = (step_size * 0.5) if step_size else EXTERNAL_CHANGE_TOLERANCE
 
             # Two-tiered matching: strict consumes, loose suppresses.
@@ -714,13 +766,23 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                         "Thermostat mode changed or returned to active state; updated target to %s without triggering external change",
                         real_target,
                     )
-                elif is_recent_write:
-                    if self._last_commanded_real_target is not None and math.isclose(
+                elif self._should_suppress_external_target_sync():
+                    self._last_snapped_real_target = self._resolve_snapped_target(
                         real_target,
                         self._last_commanded_real_target,
-                        abs_tol=loose_tolerance,
-                    ):
-                        self._last_snapped_real_target = real_target
+                        loose_tolerance,
+                    )
+                    self._log_debug(
+                        "Real target %s changed during automatic sensor fallback or recovery - ignoring potential external change",
+                        real_target,
+                    )
+                elif is_recent_write:
+                    self._last_snapped_real_target = self._resolve_snapped_target(
+                        real_target,
+                        self._last_commanded_real_target,
+                        loose_tolerance,
+                        default=self._last_snapped_real_target,
+                    )
                     self._log_debug(
                         "Real target %s changed during post-write grace period (%.1fs < %.1fs) - ignoring potential echo",
                         real_target,
@@ -762,18 +824,53 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 self._log_debug("Initial real target captured: %s", real_target)
 
         # Track dual setpoint changes on the physical thermostat
+        old_real_low = (
+            _coerce_temperature(old_state.attributes.get(ATTR_TARGET_TEMP_LOW))
+            if old_state
+            else None
+        )
+        old_real_high = (
+            _coerce_temperature(old_state.attributes.get(ATTR_TARGET_TEMP_HIGH))
+            if old_state
+            else None
+        )
         real_target_low = self._get_real_target_temperature_low()
         real_target_high = self._get_real_target_temperature_high()
         if real_target_low is not None or real_target_high is not None:
             self._detect_external_dual_target_change(
-                real_target_low, real_target_high, skip_external_change
+                real_target_low,
+                real_target_high,
+                skip_external_change,
+                old_real_low=old_real_low,
+                old_real_high=old_real_high,
             )
 
-        self._schedule_target_realign(trigger_source="real")
+        if new_state.state in (HVACMode.OFF, STATE_UNAVAILABLE, STATE_UNKNOWN):
+            self._cancel_cooldown_timer()
+            self._reset_fallback_recovery_state()
+        else:
+            self._schedule_target_realign(trigger_source="real")
         self.async_write_ha_state()
 
     @callback
-    def _async_handle_sensor_state_event(self, event) -> None:
+    def _async_handle_physical_temperature_event(
+        self, event: Event[EventStateChangedData]
+    ) -> None:
+        """Realign measurements without treating them as setpoint changes."""
+        new_state: State | None = event.data.get("new_state")
+        if self._physical_temperature_sensor_entity_id:
+            self._sensor_precisions[self._physical_temperature_sensor_entity_id] = (
+                self._infer_sensor_precision(new_state)
+            )
+            self._read_physical_temperature_sensor(new_state)
+        trigger = "sensor" if self._is_physical_sensor_preset_selected() else "real"
+        self._schedule_target_realign(trigger_source=trigger)
+        self.async_write_ha_state()
+
+    @callback
+    def _async_handle_sensor_state_event(
+        self, event: Event[EventStateChangedData]
+    ) -> None:
         """Handle updates to any configured sensor."""
 
         entity_id = event.data.get("entity_id")
@@ -785,10 +882,25 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             new_state.state if new_state else None,
         )
 
+        was_in_fallback = self._is_in_sensor_fallback()
         if entity_id:
             self._sensor_states[entity_id] = new_state
             self._sensor_precisions[entity_id] = self._infer_sensor_precision(new_state)
         self._update_sensor_health_from_state(entity_id, new_state)
+        is_in_fallback = self._is_in_sensor_fallback()
+        if is_in_fallback != was_in_fallback:
+            self._last_acted_sensor_temp = None
+        if is_in_fallback:
+            if not was_in_fallback:
+                self._reset_overdrive_state()
+            self._reset_fallback_recovery_state()
+            self._schedule_fallback_timer()
+        elif was_in_fallback:
+            self._cancel_fallback_timer()
+            self._awaiting_fallback_recovery = True
+            self._fallback_recovery_grace_until = (
+                time.monotonic() + POST_WRITE_GRACE_PERIOD
+            )
         if self._is_active_sensor_entity(entity_id):
             self._schedule_target_realign(trigger_source="sensor")
         self.async_write_ha_state()
@@ -801,6 +913,92 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
     def _is_remote_sensor_controlling(self) -> bool:
         """Return True if a healthy remote sensor preset is actively controlling."""
         return self.preset_mode != self._physical_sensor_name
+
+    def _is_in_sensor_fallback(self) -> bool:
+        """Return True when a remote preset is selected but falling back to physical."""
+        return (
+            not self._is_physical_sensor_preset_selected()
+            and not self._is_remote_sensor_controlling()
+        )
+
+    def _should_suppress_external_target_sync(self) -> bool:
+        """Return True if external target detection should be suppressed for fallback."""
+        if self._is_in_sensor_fallback() or self._awaiting_fallback_recovery:
+            return True
+        return time.monotonic() < self._fallback_recovery_grace_until
+
+    def _reset_fallback_recovery_state(self) -> None:
+        """Clear pending post-fallback recovery suppression state."""
+        self._awaiting_fallback_recovery = False
+        self._fallback_recovery_grace_until = 0.0
+
+    def _clear_awaiting_fallback_recovery_if_active(self) -> None:
+        """Clear pending recovery flag once remote control is no longer in fallback."""
+        if not self._is_in_sensor_fallback():
+            self._awaiting_fallback_recovery = False
+
+    def _cancel_fallback_timer(self) -> None:
+        """Cancel any pending permanent-fallback timer."""
+        if self._fallback_timer_unsub:
+            self._fallback_timer_unsub()
+            self._fallback_timer_unsub = None
+
+    def _schedule_fallback_timer(self) -> None:
+        """Schedule permanent switch to physical preset if sensor stays unavailable."""
+        if (
+            self._fallback_timeout_seconds <= 0
+            or self._fallback_timer_unsub is not None
+        ):
+            return
+        self._fallback_timer_unsub = async_call_later(
+            self.hass,
+            self._fallback_timeout_seconds,
+            self._async_commit_permanent_fallback,
+        )
+
+    @callback
+    def _async_commit_permanent_fallback(self, _now: datetime.datetime) -> None:
+        """Permanently switch to the physical preset after prolonged sensor dropout."""
+        self._fallback_timer_unsub = None
+        if not self._is_in_sensor_fallback():
+            return
+
+        dropped_sensor = self._selected_sensor_name
+        self._selected_sensor_name = self._physical_sensor_name
+        self._reset_overdrive_state()
+        self._reset_commanded_targets()
+        self._reset_fallback_recovery_state()
+        self._last_acted_sensor_temp = None
+
+        minutes = self._fallback_timeout_seconds / 60.0
+        duration_display = (
+            f"{int(minutes)} minute{'s' if int(minutes) != 1 else ''}"
+            if minutes.is_integer()
+            else f"{minutes:.1f} minutes"
+        )
+        message = (
+            f"Permanently switched to '{self._physical_sensor_name}' because "
+            f"'{dropped_sensor}' remained unavailable for {duration_display}"
+        )
+        _LOGGER.warning("%s %s", self.entity_id, message)
+        self._schedule_logbook(message)
+        self._schedule_target_realign(trigger_source="preset")
+        self.async_write_ha_state()
+
+    @staticmethod
+    def _resolve_snapped_target(
+        real_val: float,
+        commanded_val: float | None,
+        loose_tolerance: float,
+        *,
+        default: float | None = None,
+    ) -> float | None:
+        """Return real_val when within loose_tolerance of commanded_val, else default."""
+        if commanded_val is not None and math.isclose(
+            real_val, commanded_val, abs_tol=loose_tolerance
+        ):
+            return real_val
+        return default
 
     def _reset_overdrive_state(self) -> None:
         """Reset all active overdrive flags."""
@@ -858,8 +1056,65 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             return False
         return sensor.entity_id == entity_id
 
+    def _loose_request_tolerance(self) -> float:
+        """Return the loose tolerance used when matching hardware-snapped targets."""
+        step_size = self.target_temperature_step or 0
+        return max(PENDING_REQUEST_TOLERANCE_MAX, step_size * 0.75)
+
+    @staticmethod
+    def _matches_snapped_target(
+        current: float | None,
+        desired: float,
+        commanded: float | None,
+        snapped: float | None,
+        tolerance: float = REALIGN_TARGET_TOLERANCE,
+    ) -> bool:
+        """Return True if current already equals desired or its known snapped readback."""
+        if current is None:
+            return False
+        if math.isclose(current, desired, abs_tol=tolerance):
+            return True
+        return (
+            commanded is not None
+            and snapped is not None
+            and math.isclose(desired, commanded, abs_tol=tolerance)
+            and math.isclose(current, snapped, abs_tol=tolerance)
+        )
+
+    def _consume_pending_for_endpoint(
+        self, real_val: float | None, strict_tolerance: float, loose_tolerance: float
+    ) -> bool:
+        """Consume a matching pending request for one dual-setpoint endpoint."""
+        if real_val is None:
+            return False
+        if self._consume_real_target_request(real_val, strict_tolerance):
+            return True
+        if self._has_pending_real_target_request(real_val, loose_tolerance):
+            self._consume_real_target_request(real_val, loose_tolerance)
+            return True
+        return False
+
+    async def _async_log_logbook(self, message: str) -> None:
+        """Write an entry to the Home Assistant logbook for this entity."""
+        await self.hass.services.async_call(
+            LOGBOOK_DOMAIN,
+            LOGBOOK_SERVICE_LOG,
+            {
+                "name": self.name,
+                "entity_id": self.entity_id,
+                "message": message,
+            },
+            blocking=False,
+        )
+
+    def _schedule_logbook(self, message: str) -> None:
+        """Schedule a logbook entry without awaiting from synchronous callbacks."""
+        self.hass.async_create_task(self._async_log_logbook(message))
+
     @callback
-    def _async_handle_humidity_sensor_state_event(self, event) -> None:
+    def _async_handle_humidity_sensor_state_event(
+        self, event: Event[EventStateChangedData]
+    ) -> None:
         """Handle updates to any configured humidity sensor."""
         entity_id = event.data.get("entity_id")
         new_state: State | None = event.data.get("new_state")
@@ -898,12 +1153,24 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         except (ValueError, TypeError):
             return None
 
+    @staticmethod
+    def _coalesce_trigger_source(
+        current: str | None, incoming: str | None
+    ) -> str | None:
+        """Coalesce queued realignment trigger sources while preserving 'preset'."""
+        if current == "preset" or incoming == "preset":
+            return "preset"
+        if current == incoming:
+            return current
+        return None
+
     def _schedule_target_realign(
         self, retry: bool = False, trigger_source: str | None = None
     ) -> None:
         if self._sensor_realign_task and not self._sensor_realign_task.done():
-            if trigger_source != "sensor":
-                self._realign_trigger_source = None
+            self._realign_trigger_source = self._coalesce_trigger_source(
+                self._realign_trigger_source, trigger_source
+            )
             return
 
         self._realign_trigger_source = trigger_source
@@ -987,11 +1254,21 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         real_low: float | None,
         real_high: float | None,
         was_not_controlling: bool,
+        old_real_low: float | None = None,
+        old_real_high: float | None = None,
     ) -> None:
         """Detect and react to external changes to dual setpoint targets."""
 
-        previous_low = self._last_real_target_temp_low
-        previous_high = self._last_real_target_temp_high
+        previous_low = (
+            old_real_low
+            if old_real_low is not None
+            else self._last_real_target_temp_low
+        )
+        previous_high = (
+            old_real_high
+            if old_real_high is not None
+            else self._last_real_target_temp_high
+        )
 
         if real_low is not None:
             self._last_real_target_temp_low = real_low
@@ -1000,62 +1277,61 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
         strict_tolerance = self._pending_request_tolerance()
         step_size = self.target_temperature_step or 0
-        loose_tolerance = max(
-            PENDING_REQUEST_TOLERANCE_MAX,
-            step_size * 0.75,
-        )
+        loose_tolerance = self._loose_request_tolerance()
 
         # Always try to consume pending requests for the current real targets
         # so they don't leak and falsely suppress future changes.
-        low_pending_consumed = False
-        if real_low is not None:
-            low_pending_consumed = self._consume_real_target_request(
-                real_low, strict_tolerance
-            )
-            if low_pending_consumed:
-                self._last_snapped_real_target_low = real_low
-            elif self._has_pending_real_target_request(real_low, loose_tolerance):
-                self._consume_real_target_request(real_low, loose_tolerance)
-                self._last_snapped_real_target_low = real_low
-                low_pending_consumed = True
+        low_pending_consumed = self._consume_pending_for_endpoint(
+            real_low, strict_tolerance, loose_tolerance
+        )
+        if low_pending_consumed:
+            self._last_snapped_real_target_low = real_low
 
-        high_pending_consumed = False
-        if real_high is not None:
-            high_pending_consumed = self._consume_real_target_request(
-                real_high, strict_tolerance
-            )
-            if high_pending_consumed:
-                self._last_snapped_real_target_high = real_high
-            elif self._has_pending_real_target_request(real_high, loose_tolerance):
-                self._consume_real_target_request(real_high, loose_tolerance)
-                self._last_snapped_real_target_high = real_high
-                high_pending_consumed = True
+        high_pending_consumed = self._consume_pending_for_endpoint(
+            real_high, strict_tolerance, loose_tolerance
+        )
+        if high_pending_consumed:
+            self._last_snapped_real_target_high = real_high
 
         if was_not_controlling:
             return
 
-        time_since_write = time.monotonic() - self._last_real_write_time
-        if time_since_write < POST_WRITE_GRACE_PERIOD:
-            if (
-                real_low is not None
-                and self._last_commanded_real_target_low is not None
-                and math.isclose(
+        if self._should_suppress_external_target_sync():
+            if real_low is not None:
+                self._last_snapped_real_target_low = self._resolve_snapped_target(
                     real_low,
                     self._last_commanded_real_target_low,
-                    abs_tol=loose_tolerance,
+                    loose_tolerance,
                 )
-            ):
-                self._last_snapped_real_target_low = real_low
-            if (
-                real_high is not None
-                and self._last_commanded_real_target_high is not None
-                and math.isclose(
+            if real_high is not None:
+                self._last_snapped_real_target_high = self._resolve_snapped_target(
                     real_high,
                     self._last_commanded_real_target_high,
-                    abs_tol=loose_tolerance,
+                    loose_tolerance,
                 )
-            ):
-                self._last_snapped_real_target_high = real_high
+            self._log_debug(
+                "Dual real targets (low=%s, high=%s) changed during automatic sensor fallback or recovery - ignoring potential external change",
+                real_low,
+                real_high,
+            )
+            return
+
+        time_since_write = time.monotonic() - self._last_real_write_time
+        if time_since_write < POST_WRITE_GRACE_PERIOD:
+            if real_low is not None:
+                self._last_snapped_real_target_low = self._resolve_snapped_target(
+                    real_low,
+                    self._last_commanded_real_target_low,
+                    loose_tolerance,
+                    default=self._last_snapped_real_target_low,
+                )
+            if real_high is not None:
+                self._last_snapped_real_target_high = self._resolve_snapped_target(
+                    real_high,
+                    self._last_commanded_real_target_high,
+                    loose_tolerance,
+                    default=self._last_snapped_real_target_high,
+                )
             return
 
         abs_tol = (step_size * 0.5) if step_size else EXTERNAL_CHANGE_TOLERANCE
@@ -1083,7 +1359,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 commanded_val=self._last_commanded_real_target_low,
                 snapped_val=self._last_snapped_real_target_low,
                 previous_val=previous_low,
-                old_val=None,
+                old_val=old_real_low,
                 loose_tolerance=loose_tolerance,
                 abs_tol=abs_tol,
             )
@@ -1104,7 +1380,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 commanded_val=self._last_commanded_real_target_high,
                 snapped_val=self._last_snapped_real_target_high,
                 previous_val=previous_high,
-                old_val=None,
+                old_val=old_real_high,
                 loose_tolerance=loose_tolerance,
                 abs_tol=abs_tol,
             )
@@ -1171,17 +1447,8 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                     parts.append(f"Low={self._virtual_target_temperature_low}")
 
                 if parts:
-                    self.hass.async_create_task(
-                        self.hass.services.async_call(
-                            LOGBOOK_DOMAIN,
-                            LOGBOOK_SERVICE_LOG,
-                            {
-                                "name": self.name,
-                                "entity_id": self.entity_id,
-                                "message": f"Updated dual setpoints: {', '.join(parts)} (by Physical Thermostat Override)",
-                            },
-                            blocking=False,
-                        )
+                    self._schedule_logbook(
+                        f"Updated dual setpoints: {', '.join(parts)} (by Physical Thermostat Override)"
                     )
 
             return
@@ -1283,42 +1550,91 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         if self._real_state:
             if unit := self._real_state.attributes.get("temperature_unit"):
                 return unit
-            if unit := self._real_state.attributes.get("unit_of_measurement"):
+            if unit := self._real_state.attributes.get(ATTR_UNIT_OF_MEASUREMENT):
                 return unit
         return self.hass.config.units.temperature_unit or UnitOfTemperature.CELSIUS
 
+    def _is_uninitialized_temperature(self, value: float) -> bool:
+        """Return True if value looks like an uninitialized or below-min sensor reading."""
+        is_uninitialized_temp = (
+            self.native_temperature_unit == UnitOfTemperature.FAHRENHEIT
+            and math.isclose(value, UNINITIALIZED_TEMP_FAHRENHEIT, abs_tol=0.1)
+        ) or (
+            self.native_temperature_unit == UnitOfTemperature.CELSIUS
+            and math.isclose(value, UNINITIALIZED_TEMP_CELSIUS, abs_tol=0.1)
+        )
+        is_below_min = self._min_temp is not None and value < (self._min_temp - 0.1)
+        return is_uninitialized_temp or is_below_min
+
+    def _read_physical_temperature_sensor(
+        self, sensor_state: State | None | object = _UNSET
+    ) -> float | None:
+        """Read, validate, and track health for the optional physical temperature sensor."""
+        entity_id = self._physical_temperature_sensor_entity_id
+        if not entity_id:
+            return None
+        sensor: State | None
+        if sensor_state is _UNSET:
+            sensor = self.hass.states.get(entity_id)
+        else:
+            sensor = sensor_state  # type: ignore[assignment]
+        raw_value = _coerce_temperature(sensor.state) if sensor else None
+        unit = sensor.attributes.get(ATTR_UNIT_OF_MEASUREMENT) if sensor else None
+        valid_units = (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT)
+        if (
+            raw_value is not None
+            and math.isfinite(raw_value)
+            and unit in valid_units
+            and self.native_temperature_unit in valid_units
+        ):
+            converted = TemperatureConverter.convert(
+                raw_value, unit, self.native_temperature_unit
+            )
+            if self._is_uninitialized_temperature(converted):
+                _LOGGER.warning(
+                    "Thermostat Proxy (%s): Physical temperature sensor %s reported current temperature %.1f%s; ignoring as uninitialized reading",
+                    self.entity_id,
+                    entity_id,
+                    converted,
+                    self.native_temperature_unit or "",
+                )
+                self._mark_entity_health(entity_id, False)
+                return None
+            self._mark_entity_health(entity_id, True)
+            if entity_id not in self._sensor_precisions:
+                self._sensor_precisions[entity_id] = self._infer_sensor_precision(
+                    sensor
+                )
+            return converted
+        self._mark_entity_health(entity_id, False)
+        return None
+
     def _get_real_current_temperature(self) -> float | None:
+        phys_sensor_value = self._read_physical_temperature_sensor()
         if not self._real_state:
             self._mark_entity_health(self._real_entity_id, False)
             return None
         if self._real_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             self._mark_entity_health(self._real_entity_id, False)
             return None
+        if phys_sensor_value is not None:
+            self._mark_entity_health(self._real_entity_id, True)
+            return phys_sensor_value
         value = _coerce_temperature(
             self._real_state.attributes.get(ATTR_CURRENT_TEMPERATURE)
         )
-        if value is not None:
+        if value is not None and self._is_uninitialized_temperature(value):
             humidity = self._real_state.attributes.get(ATTR_CURRENT_HUMIDITY)
-            is_uninitialized_temp = (
-                self.native_temperature_unit == UnitOfTemperature.FAHRENHEIT
-                and math.isclose(value, UNINITIALIZED_TEMP_FAHRENHEIT, abs_tol=0.1)
-            ) or (
-                self.native_temperature_unit == UnitOfTemperature.CELSIUS
-                and math.isclose(value, UNINITIALIZED_TEMP_CELSIUS, abs_tol=0.1)
+            _LOGGER.warning(
+                "Thermostat Proxy (%s): Real thermostat %s reported current temperature %.1f%s (humidity: %s%%); ignoring as uninitialized reading",
+                self.entity_id,
+                self._real_entity_id,
+                value,
+                self.native_temperature_unit or "",
+                humidity,
             )
-            is_below_min = self._min_temp is not None and value < (self._min_temp - 0.1)
-
-            if is_uninitialized_temp or is_below_min:
-                _LOGGER.warning(
-                    "Thermostat Proxy (%s): Real thermostat %s reported current temperature %.1f%s (humidity: %s%%); ignoring as uninitialized reading",
-                    self.entity_id,
-                    self._real_entity_id,
-                    value,
-                    self.native_temperature_unit or "",
-                    humidity,
-                )
-                self._mark_entity_health(self._real_entity_id, False)
-                return None
+            self._mark_entity_health(self._real_entity_id, False)
+            return None
 
         self._mark_entity_health(self._real_entity_id, value is not None)
         return value
@@ -1389,7 +1705,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         self,
         reference_temp: float | None,
         sensor_temp: float | None,
-        not_cooling: bool,
+        real_action: str | None,
     ) -> float:
         """Evaluate humidity overdrive and return the cooling offset to apply.
 
@@ -1427,20 +1743,27 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             sensor_temp > min_overcool_target if sensor_temp is not None else False
         )
 
+        cooling_is_idle = real_action in OVERDRIVE_IDLE_ACTIONS
+        cooling_is_active = real_action == HVACAction.COOLING
+
         if (
             want_dehum
             and can_overcool
-            and (not_cooling or self._active_overdrive_humidity)
+            and (
+                cooling_is_idle
+                or (cooling_is_active and self._active_overdrive_humidity)
+            )
         ):
             was_active = self._active_overdrive_humidity
             self._active_overdrive_humidity = True
             if not was_active:
                 _LOGGER.info(
                     "Humidity Overdrive active: Dehumidification required "
-                    "(current: %s%%, target: %s%%) but thermostat idle. "
+                    "(current: %s%%, target: %s%%) while thermostat action is '%s'. "
                     "Applying %s offset.",
                     curr_humidity,
                     self._virtual_target_humidity,
+                    real_action,
                     OVERDRIVE_ADJUSTMENT_COOL,
                 )
             return OVERDRIVE_ADJUSTMENT_COOL
@@ -1553,7 +1876,13 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         """
         base = self._target_temp_step or self._precision_override or super().precision
         sensor = self._sensor_lookup.get(self._selected_sensor_name)
-        if sensor and not sensor.is_physical:
+        if sensor and (
+            not sensor.is_physical
+            or (
+                self._physical_temperature_sensor_entity_id
+                and self._entity_health.get(self._physical_temperature_sensor_entity_id)
+            )
+        ):
             sensor_precision = self._get_active_sensor_display_precision()
             if base is not None:
                 return min(base, sensor_precision)
@@ -1563,7 +1892,14 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
     def _get_active_sensor_precision(self) -> float:
         """Return the active sensor's inferred precision, or DEFAULT_PRECISION."""
         sensor = self._sensor_lookup.get(self._selected_sensor_name)
-        if not sensor or sensor.is_physical:
+        if not sensor:
+            return 0
+        if sensor.is_physical:
+            if self._physical_temperature_sensor_entity_id:
+                return self._sensor_precisions.get(
+                    self._physical_temperature_sensor_entity_id,
+                    DEFAULT_PRECISION,
+                )
             return 0
         return self._sensor_precisions.get(sensor.entity_id, DEFAULT_PRECISION)
 
@@ -1591,10 +1927,10 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
     @property
     def native_current_temperature(self) -> float | None:
-        return (
-            self._get_active_sensor_temperature()
-            or self._get_real_current_temperature()
-        )
+        active_temp = self._get_active_sensor_temperature()
+        if active_temp is not None:
+            return active_temp
+        return self._get_real_current_temperature()
 
     @property
     def current_temperature(self) -> float | None:
@@ -1603,7 +1939,10 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
     @property
     def current_humidity(self) -> float | None:
-        return self._get_active_sensor_humidity() or self._get_real_current_humidity()
+        active_humidity = self._get_active_sensor_humidity()
+        if active_humidity is not None:
+            return active_humidity
+        return self._get_real_current_humidity()
 
     @property
     def target_humidity(self) -> int | None:
@@ -1750,8 +2089,11 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 ATTR_ACTIVE_HUMIDITY_SENSOR_ENTITY_ID: active_humidity_entity_id,
                 ATTR_HUMIDITY_OVERDRIVE_ACTIVE: self._active_overdrive_humidity,
                 ATTR_REAL_CURRENT_TEMPERATURE: self._get_real_current_temperature(),
-                ATTR_REAL_TARGET_TEMPERATURE: self._last_real_target_temp
-                or self._get_real_target_temperature(),
+                ATTR_REAL_TARGET_TEMPERATURE: (
+                    self._last_real_target_temp
+                    if self._last_real_target_temp is not None
+                    else self._get_real_target_temperature()
+                ),
                 ATTR_REAL_CURRENT_HUMIDITY: self._get_real_current_humidity(),
                 ATTR_SELECTED_SENSOR_OPTIONS: {
                     item.name: (
@@ -1807,6 +2149,15 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 parts.append(f"Low={constrained_low}")
                 new_virtual_low = constrained_low
 
+        if ATTR_TARGET_TEMP_LOW not in payload and ATTR_TARGET_TEMP_HIGH not in payload:
+            _LOGGER.warning(
+                "Set dual temperature called with invalid values (low='%s', high='%s') for %s",
+                low,
+                high,
+                self.entity_id,
+            )
+            return
+
         if ATTR_TARGET_TEMP_LOW in payload and ATTR_TARGET_TEMP_HIGH in payload:
             p_low = payload[ATTR_TARGET_TEMP_LOW]
             p_high = payload[ATTR_TARGET_TEMP_HIGH]
@@ -1816,12 +2167,20 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 ref_low = (
                     new_virtual_low
                     if new_virtual_low is not None
-                    else (self._virtual_target_temperature_low or p_low)
+                    else (
+                        self._virtual_target_temperature_low
+                        if self._virtual_target_temperature_low is not None
+                        else p_low
+                    )
                 )
                 ref_high = (
                     new_virtual_high
                     if new_virtual_high is not None
-                    else (self._virtual_target_temperature_high or p_high)
+                    else (
+                        self._virtual_target_temperature_high
+                        if self._virtual_target_temperature_high is not None
+                        else p_high
+                    )
                 )
                 if display_current <= ref_low:
                     p_heat = True
@@ -1861,15 +2220,8 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         actor_name = await self._get_actor_name()
         suffix = f" (by {actor_name})" if actor_name else ""
 
-        await self.hass.services.async_call(
-            LOGBOOK_DOMAIN,
-            LOGBOOK_SERVICE_LOG,
-            {
-                "name": self.name,
-                "entity_id": self.entity_id,
-                "message": f"Updated dual setpoints: {', '.join(parts)}{suffix}",
-            },
-            blocking=False,
+        await self._async_log_logbook(
+            f"Updated dual setpoints: {', '.join(parts)}{suffix}"
         )
 
         previous_state = (
@@ -1924,6 +2276,8 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 self._remove_real_target_request(payload[ATTR_TARGET_TEMP_LOW])
             raise
 
+        self._cancel_cooldown_timer()
+        self._reset_fallback_recovery_state()
         if new_virtual_high is not None:
             self._virtual_target_temperature_high = new_virtual_high
         if new_virtual_low is not None:
@@ -1969,20 +2323,20 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
             display_current = self.native_current_temperature
             real_current = self._get_real_current_temperature()
-            if display_current is None or real_current is None:
-                _LOGGER.warning(
-                    "Cannot compute temperature delta for %s because sensor or thermostat is missing",
-                    self.entity_id,
-                )
-                return
+            is_remote_controlling = self._is_remote_sensor_controlling()
+            if not is_remote_controlling:
+                calculated_real_target = constrained_target
+            else:
+                if display_current is None or real_current is None:
+                    _LOGGER.warning(
+                        "Cannot compute temperature delta for %s because sensor or thermostat is missing",
+                        self.entity_id,
+                    )
+                    return
 
-            delta = constrained_target - display_current
-            if self._max_sync_offset and abs(delta) > self._max_sync_offset:
-                raise ValueError(
-                    f"Requested target {constrained_target} requires an offset of {abs(delta)}°, "
-                    f"which exceeds the configured max_sync_offset ({self._max_sync_offset}°)."
-                )
-            calculated_real_target = real_current + delta
+                delta = constrained_target - display_current
+                calculated_real_target = real_current + delta
+
             real_target = self._apply_safety_clamp(
                 calculated_real_target, reference_target=constrained_target
             )
@@ -1993,10 +2347,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 )
                 return
             real_target = self._apply_target_constraints(real_target)
-            if (
-                not self._is_physical_sensor_preset_selected()
-                and real_target is not None
-            ):
+            if is_remote_controlling and real_target is not None:
                 target_mode = kwargs.get(ATTR_HVAC_MODE) or self.hvac_mode
                 if target_mode in (HVACMode.COOL, HVACMode.HEAT):
                     real_target = self._prevent_satisfied_rounding_crossover(
@@ -2063,6 +2414,8 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 self._remove_real_target_request(real_target)
                 raise
 
+            self._cancel_cooldown_timer()
+            self._reset_fallback_recovery_state()
             self._virtual_target_temperature = constrained_target
             self.async_write_ha_state()
 
@@ -2127,19 +2480,23 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         self._log_debug("async_set_hvac_mode called with mode: %s", hvac_mode)
-        # Reset overdrive state on mode change
-        self._reset_overdrive_state()
-        self._reset_commanded_targets()
+        async with self._command_lock:
+            # Reset overdrive state on mode change
+            self._reset_overdrive_state()
+            self._reset_commanded_targets()
+            if hvac_mode == HVACMode.OFF:
+                self._cancel_cooldown_timer()
+                self._reset_fallback_recovery_state()
 
-        await self.hass.services.async_call(
-            CLIMATE_DOMAIN,
-            SERVICE_SET_HVAC_MODE,
-            {
-                ATTR_ENTITY_ID: self._real_entity_id,
-                ATTR_HVAC_MODE: hvac_mode,
-            },
-            blocking=True,
-        )
+            await self.hass.services.async_call(
+                CLIMATE_DOMAIN,
+                SERVICE_SET_HVAC_MODE,
+                {
+                    ATTR_ENTITY_ID: self._real_entity_id,
+                    ATTR_HVAC_MODE: hvac_mode,
+                },
+                blocking=True,
+            )
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Set new target fan mode."""
@@ -2179,8 +2536,6 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         self._log_debug("async_set_preset_mode called with preset: %s", preset_mode)
-        self._reset_overdrive_state()
-        self._reset_commanded_targets()
         if preset_mode not in self._sensor_lookup:
             raise ValueError(f"Unknown preset '{preset_mode}'")
 
@@ -2205,14 +2560,20 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                         f"Cannot switch to '{preset_mode}' because the sensor is currently unavailable"
                     )
 
-        self._selected_sensor_name = preset_mode
-        # Only rebuild the virtual target if we don't yet have a stored value (e.g. very first run).
-        if self._virtual_target_temperature is None:
-            real_target = (
-                self._last_real_target_temp or self._get_real_target_temperature()
-            )
-            if real_target is not None:
-                self._sync_virtual_target_from_real(real_target)
+        async with self._command_lock:
+            self._reset_overdrive_state()
+            self._reset_commanded_targets()
+            self._selected_sensor_name = preset_mode
+            self._reset_fallback_recovery_state()
+            self._cancel_fallback_timer()
+            # Only rebuild the virtual target if we don't yet have a stored value (e.g. very first run).
+            if self._virtual_target_temperature is None:
+                real_target = self._last_real_target_temp
+                if real_target is None:
+                    real_target = self._get_real_target_temperature()
+                if real_target is not None:
+                    self._sync_virtual_target_from_real(real_target)
+
         await self._async_realign_real_target_from_sensor(trigger_source="preset")
         self.async_write_ha_state()
 
@@ -2236,16 +2597,8 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         actor_name = await self._get_actor_name()
         suffix = f" (by {actor_name})" if actor_name else ""
 
-        await self.hass.services.async_call(
-            LOGBOOK_DOMAIN,
-            LOGBOOK_SERVICE_LOG,
-            {
-                "name": self.name,
-                "entity_id": self.entity_id,
-                "message": "Preset changed to '%s': %s%s"
-                % (preset_mode, " | ".join(segments), suffix),
-            },
-            blocking=False,
+        await self._async_log_logbook(
+            "Preset changed to '%s': %s%s" % (preset_mode, " | ".join(segments), suffix)
         )
 
     async def _async_log_virtual_target_sync(
@@ -2327,18 +2680,9 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         if not segments:
             segments.append("no context available")
 
-        await self.hass.services.async_call(
-            LOGBOOK_DOMAIN,
-            LOGBOOK_SERVICE_LOG,
-            {
-                "name": self.name,
-                "entity_id": self.entity_id,
-                "message": (
-                    "Virtual target auto-synced after %s reported a new target: %s"
-                    % (self._real_entity_id, " | ".join(segments))
-                ),
-            },
-            blocking=False,
+        await self._async_log_logbook(
+            "Virtual target auto-synced after %s reported a new target: %s"
+            % (self._real_entity_id, " | ".join(segments))
         )
 
     async def _async_log_physical_override(
@@ -2361,18 +2705,9 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
         action = "switched" if switched else "kept"
 
-        await self.hass.services.async_call(
-            LOGBOOK_DOMAIN,
-            LOGBOOK_SERVICE_LOG,
-            {
-                "name": self.name,
-                "entity_id": self.entity_id,
-                "message": (
-                    "Detected external target change; %s preset to '%s': %s"
-                    % (action, self._physical_sensor_name, " | ".join(segments))
-                ),
-            },
-            blocking=False,
+        await self._async_log_logbook(
+            "Detected external target change; %s preset to '%s': %s"
+            % (action, self._physical_sensor_name, " | ".join(segments))
         )
 
     async def _async_log_target_humidity(
@@ -2403,17 +2738,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         context_text = f": {' | '.join(segments)}" if segments else ""
         message = f"Target humidity set to {target_humidity}%{suffix}{context_text}"
         _LOGGER.info("%s %s", self.entity_id, message)
-
-        await self.hass.services.async_call(
-            LOGBOOK_DOMAIN,
-            LOGBOOK_SERVICE_LOG,
-            {
-                "name": self.name,
-                "entity_id": self.entity_id,
-                "message": message,
-            },
-            blocking=False,
-        )
+        await self._async_log_logbook(message)
 
     def _did_just_meet_target(self, sensor_temp: float) -> bool:
         """Check if active sensor just crossed/met any target temperature."""
@@ -2481,7 +2806,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         return False
 
     def _evaluate_single_target_overdrive(
-        self, sensor_temp: float
+        self, sensor_temp: float | None
     ) -> tuple[bool, float]:
         """Evaluate temperature and humidity overdrive for single-setpoint mode."""
         overdrive_active = False
@@ -2489,6 +2814,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
         if (
             self._is_remote_sensor_controlling()
+            and sensor_temp is not None
             and self._real_state
             and self.hvac_mode in (HVACMode.HEAT, HVACMode.COOL)
         ):
@@ -2508,20 +2834,27 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                         sensor_temp + tolerance
                     )
 
-                not_heating = real_action != HVACAction.HEATING
+                heating_is_idle = real_action in OVERDRIVE_IDLE_ACTIONS
+                heating_is_active = real_action == HVACAction.HEATING
                 if (
                     self._overdrive_offset > 0
                     and want_heat
-                    and (not_heating or self._active_overdrive_heat)
+                    and (
+                        heating_is_idle
+                        or (heating_is_active and self._active_overdrive_heat)
+                    )
                 ):
+                    was_active = self._active_overdrive_heat
                     self._active_overdrive_heat = True
                     overdrive_active = True
                     # Push target up to force start
                     overdrive_adjust = self._overdrive_offset
-                    _LOGGER.info(
-                        "Overdrive active: Heating required but thermostat idle. Applying +%s offset.",
-                        overdrive_adjust,
-                    )
+                    if not was_active:
+                        _LOGGER.info(
+                            "Overdrive active: Heating required while thermostat action is '%s'. Applying +%s offset.",
+                            real_action,
+                            overdrive_adjust,
+                        )
                 else:
                     self._active_overdrive_heat = False
 
@@ -2537,20 +2870,27 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                         sensor_temp - tolerance
                     )
 
-                not_cooling = real_action != HVACAction.COOLING
+                cooling_is_idle = real_action in OVERDRIVE_IDLE_ACTIONS
+                cooling_is_active = real_action == HVACAction.COOLING
                 if (
                     self._overdrive_offset > 0
                     and want_cool
-                    and (not_cooling or self._active_overdrive_cool)
+                    and (
+                        cooling_is_idle
+                        or (cooling_is_active and self._active_overdrive_cool)
+                    )
                 ):
+                    was_active = self._active_overdrive_cool
                     self._active_overdrive_cool = True
                     overdrive_active = True
                     # Push target down to force start
                     overdrive_adjust = -self._overdrive_offset
-                    _LOGGER.info(
-                        "Overdrive active: Cooling required but thermostat idle. Applying %s offset.",
-                        overdrive_adjust,
-                    )
+                    if not was_active:
+                        _LOGGER.info(
+                            "Overdrive active: Cooling required while thermostat action is '%s'. Applying %s offset.",
+                            real_action,
+                            overdrive_adjust,
+                        )
                 else:
                     self._active_overdrive_cool = False
 
@@ -2559,7 +2899,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                     humidity_adjust = self._evaluate_humidity_overdrive(
                         self._virtual_target_temperature,
                         sensor_temp,
-                        not_cooling,
+                        real_action,
                     )
                     if humidity_adjust != 0.0:
                         overdrive_active = True
@@ -2582,19 +2922,36 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 self._virtual_target_temperature_low is None
                 and self._virtual_target_temperature_high is None
             ):
+                self._clear_awaiting_fallback_recovery_if_active()
                 return
         elif self._virtual_target_temperature is None:
             self._virtual_target_temperature = self._apply_target_constraints(
                 self._get_real_target_temperature()
             )
             if self._virtual_target_temperature is None:
+                self._clear_awaiting_fallback_recovery_if_active()
                 return
+
+        if (
+            self.hvac_mode in (HVACMode.OFF, None)
+            or not self._real_state
+            or self._real_state.state
+            in (HVACMode.OFF, STATE_UNAVAILABLE, STATE_UNKNOWN)
+        ):
+            self._cancel_cooldown_timer()
+            self._reset_fallback_recovery_state()
+            self._log_debug(
+                "Skipping target realignment because physical thermostat is off or unavailable (state=%s)",
+                self._real_state.state if self._real_state else None,
+            )
+            return
 
         if trigger_source == "sensor":
             active_sensor_temp = self._get_active_sensor_temperature()
             if active_sensor_temp is not None and self._should_skip_sensor_realign(
                 active_sensor_temp, trigger_source
             ):
+                self._clear_awaiting_fallback_recovery_if_active()
                 return
 
         now = time.monotonic()
@@ -2608,210 +2965,261 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                         self._cooldown_period - time_since_last_write,
                         retry_delay,
                     )
+                    self._pending_cooldown_trigger_source = trigger_source
                     self._cooldown_timer_unsub = async_call_later(
                         self.hass, retry_delay, self._async_cooldown_retry
+                    )
+                else:
+                    self._pending_cooldown_trigger_source = (
+                        self._coalesce_trigger_source(
+                            self._pending_cooldown_trigger_source, trigger_source
+                        )
                     )
                 return
 
         # If we proceed, clear any pending retry since we are acting now
-        if self._cooldown_timer_unsub:
-            self._cooldown_timer_unsub()
-            self._cooldown_timer_unsub = None
+        self._cancel_cooldown_timer()
 
         async with self._command_lock:
-            sensor_temp = self._get_active_sensor_temperature()
-            real_current = self._get_real_current_temperature()
+            started_in_fallback = self._is_in_sensor_fallback()
+            try:
+                await self._async_realign_real_target_locked(
+                    retry=retry, trigger_source=trigger_source
+                )
+            finally:
+                if not started_in_fallback:
+                    self._clear_awaiting_fallback_recovery_if_active()
 
-            self._log_debug(
-                "_async_realign_real_target_from_sensor: virtual_target=%s, sensor_temp=%s, real_current=%s",
-                self._virtual_target_temperature,
-                sensor_temp,
-                real_current,
-            )
+    async def _async_realign_real_target_locked(
+        self, *, retry: bool = False, trigger_source: str | None = None
+    ) -> None:
+        """Compute and send target realignment while holding _command_lock."""
+        sensor_temp = self._get_active_sensor_temperature()
+        real_current = self._get_real_current_temperature()
+        is_remote_controlling = self._is_remote_sensor_controlling()
 
-            if sensor_temp is None or real_current is None:
-                return
+        self._log_debug(
+            "_async_realign_real_target_from_sensor: virtual_target=%s, sensor_temp=%s, real_current=%s",
+            self._virtual_target_temperature,
+            sensor_temp,
+            real_current,
+        )
 
+        if is_remote_controlling and (sensor_temp is None or real_current is None):
+            return
+
+        if sensor_temp is not None:
             if self._should_skip_sensor_realign(sensor_temp, trigger_source):
                 return
-
             self._last_acted_sensor_temp = sensor_temp
 
-            if self.is_range_mode:
-                await self._async_realign_dual_targets(sensor_temp, real_current)
-                return
+        if self.is_range_mode:
+            await self._async_realign_dual_targets(
+                sensor_temp, real_current, trigger_source=trigger_source
+            )
+            return
 
+        if not is_remote_controlling:
+            delta = 0.0
+            calculated_real_target = self._virtual_target_temperature
+        else:
+            assert sensor_temp is not None and real_current is not None
             delta = self._virtual_target_temperature - sensor_temp
-
-            if self._max_sync_offset:
-                clamped_delta = max(
-                    -self._max_sync_offset, min(delta, self._max_sync_offset)
-                )
-                if clamped_delta != delta:
-                    _LOGGER.warning(
-                        "Thermostat Proxy (%s): Target offset %.1f exceeded max sync offset (±%.1f). Clamping offset to %.1f.",
-                        self.entity_id,
-                        delta,
-                        self._max_sync_offset,
-                        clamped_delta,
-                    )
-                    delta = clamped_delta
-
             calculated_real_target = real_current + delta
-            self._log_debug(
-                "Calculated real target: %s (delta: %s)", calculated_real_target, delta
+        self._log_debug(
+            "Calculated real target: %s (delta: %s)",
+            calculated_real_target,
+            delta,
+        )
+
+        # Overdrive Logic: Check if we are stalled
+        # Stalled = Target not met AND Real Thermostat is Idle
+        overdrive_active, overdrive_adjust = self._evaluate_single_target_overdrive(
+            sensor_temp
+        )
+
+        if overdrive_active:
+            if self._active_overdrive_humidity and real_current is not None:
+                # In humidity overdrive, temperature is satisfied (delta >= 0).
+                # Clamp the positive temperature delta so it does not cancel out
+                # the negative dehumidification overdrive adjustment.
+                calculated_real_target = (
+                    real_current + min(0.0, delta) + overdrive_adjust
+                )
+            else:
+                calculated_real_target = calculated_real_target + overdrive_adjust
+
+        desired_real_target = self._apply_safety_clamp(
+            calculated_real_target,
+            reference_target=self._virtual_target_temperature,
+        )
+        desired_real_target = self._apply_target_constraints(desired_real_target)
+        if desired_real_target is None:
+            return
+        current_real_target = self._get_real_target_temperature()
+        desired_real_target = self._apply_real_rounding_hysteresis(
+            desired_real_target,
+            calculated_real_target,
+            current_real_target,
+            trigger_source,
+            overdrive_active,
+            self._virtual_target_temperature,
+        )
+        if (
+            is_remote_controlling
+            and real_current is not None
+            and self.hvac_mode
+            in (
+                HVACMode.COOL,
+                HVACMode.HEAT,
             )
-
-            # Overdrive Logic: Check if we are stalled
-            # Stalled = Target not met AND Real Thermostat is Idle
-            overdrive_active, overdrive_adjust = self._evaluate_single_target_overdrive(
-                sensor_temp
-            )
-
-            if overdrive_active:
-                if self._active_overdrive_humidity:
-                    # In humidity overdrive, temperature is satisfied (delta >= 0).
-                    # Clamp the positive temperature delta so it does not cancel out
-                    # the negative dehumidification overdrive adjustment.
-                    calculated_real_target = (
-                        real_current + min(0.0, delta) + overdrive_adjust
-                    )
-                else:
-                    calculated_real_target = calculated_real_target + overdrive_adjust
-
-            desired_real_target = self._apply_safety_clamp(
+        ):
+            desired_real_target = self._prevent_satisfied_rounding_crossover(
+                desired_real_target,
                 calculated_real_target,
-                reference_target=self._virtual_target_temperature,
+                real_current,
+                is_cooling=(self.hvac_mode == HVACMode.COOL),
             )
-            desired_real_target = self._apply_target_constraints(desired_real_target)
-            if desired_real_target is None:
-                return
-            if self.hvac_mode in (HVACMode.COOL, HVACMode.HEAT):
-                desired_real_target = self._prevent_satisfied_rounding_crossover(
-                    desired_real_target,
-                    calculated_real_target,
-                    real_current,
-                    is_cooling=(self.hvac_mode == HVACMode.COOL),
-                )
 
-            current_real_target = self._get_real_target_temperature()
-            # We must be strict here; if the step is 1.0, 66 vs 67 must be seen as different.
-            # Using self.precision (1.0) as tolerance caused isclose(66, 67, abs_tol=1.0) -> True.
-            target_tolerance = REALIGN_TARGET_TOLERANCE
-
-            # If we are in overdrive, we might be pushing AWAY from the "correct" delta-based target
-            # So we should generally update if there's a difference.
-            # But the standard check is:
-            if current_real_target is not None and math.isclose(
-                current_real_target, desired_real_target, abs_tol=target_tolerance
-            ):
-                return
-
-            if (
-                current_real_target is not None
-                and self._last_commanded_real_target is not None
-                and self._last_snapped_real_target is not None
-                and math.isclose(
-                    desired_real_target,
-                    self._last_commanded_real_target,
-                    abs_tol=target_tolerance,
-                )
-                and math.isclose(
-                    current_real_target,
-                    self._last_snapped_real_target,
-                    abs_tol=target_tolerance,
-                )
-            ):
-                self._log_debug(
-                    "Real thermostat already at snapped target %s for commanded target %s; skipping write",
-                    current_real_target,
-                    desired_real_target,
-                )
-                return
-
-            pending_tolerance = self._pending_request_tolerance()
-            if self._has_pending_real_target_request(
-                desired_real_target, pending_tolerance
-            ):
-                return
-
-            reason_overdrive = ""
-            if overdrive_active:
-                if self._active_overdrive_humidity:
-                    reason_overdrive = " (humidity overdrive)"
-                else:
-                    reason_overdrive = " (overdrive)"
-            reason = f"sensor realignment{reason_overdrive}"
-            if retry:
-                reason += " (cooldown expired)"
-
-            await self._async_log_real_adjustment(
-                desired_target=desired_real_target,
-                reason=reason,
-                virtual_target=self._virtual_target_temperature,
-                sensor_temp=sensor_temp,
-                real_current=real_current,
-                actor_name=None,
-                overdrive_adjust=overdrive_adjust if overdrive_active else None,
+        if self.hvac_mode == HVACMode.HEAT and self._should_hold_active_heat_target(
+            sensor_temp,
+            self._virtual_target_temperature,
+            desired_real_target,
+            current_real_target,
+            trigger_source,
+            real_current,
+        ):
+            clamped_current = self._clamp_and_constrain_target(
+                current_real_target,
+                self._virtual_target_temperature,
             )
-            self._record_real_target_request(desired_real_target)
-            try:
-                # Optimistic update to prevent race conditions (echo events)
-                previous_state = (
-                    self._last_real_target_temp,
-                    self._last_real_write_time,
-                    self._last_commanded_real_target,
-                    self._last_snapped_real_target,
+            if clamped_current is not None:
+                desired_real_target = max(desired_real_target, clamped_current)
+        elif self.hvac_mode == HVACMode.COOL and self._should_hold_active_cool_target(
+            sensor_temp,
+            self._virtual_target_temperature,
+            desired_real_target,
+            current_real_target,
+            trigger_source,
+            real_current,
+            humidity_overdrive_active=self._active_overdrive_humidity,
+        ):
+            clamped_current = self._clamp_and_constrain_target(
+                current_real_target,
+                self._virtual_target_temperature,
+            )
+            if clamped_current is not None:
+                desired_real_target = min(desired_real_target, clamped_current)
+
+        # We must be strict here; if the step is 1.0, 66 vs 67 must be seen as different.
+        # Using self.precision (1.0) as tolerance caused isclose(66, 67, abs_tol=1.0) -> True.
+        target_tolerance = REALIGN_TARGET_TOLERANCE
+
+        # If we are in overdrive, we might be pushing AWAY from the "correct" delta-based target
+        # So we should generally update if there's a difference.
+        # But the standard check is:
+        if current_real_target is not None and math.isclose(
+            current_real_target, desired_real_target, abs_tol=target_tolerance
+        ):
+            return
+
+        if self._matches_snapped_target(
+            current_real_target,
+            desired_real_target,
+            self._last_commanded_real_target,
+            self._last_snapped_real_target,
+            target_tolerance,
+        ):
+            self._log_debug(
+                "Real thermostat already at snapped target %s for commanded target %s; skipping write",
+                current_real_target,
+                desired_real_target,
+            )
+            return
+
+        pending_tolerance = self._pending_request_tolerance()
+        if self._has_pending_real_target_request(
+            desired_real_target, pending_tolerance
+        ):
+            return
+
+        reason_overdrive = ""
+        if overdrive_active:
+            if self._active_overdrive_humidity:
+                reason_overdrive = " (humidity overdrive)"
+            else:
+                reason_overdrive = " (overdrive)"
+        reason = f"sensor realignment{reason_overdrive}"
+        if retry:
+            reason += " (cooldown expired)"
+
+        await self._async_log_real_adjustment(
+            desired_target=desired_real_target,
+            reason=reason,
+            virtual_target=self._virtual_target_temperature,
+            sensor_temp=sensor_temp,
+            real_current=real_current,
+            actor_name=None,
+            overdrive_adjust=overdrive_adjust if overdrive_active else None,
+        )
+        self._record_real_target_request(desired_real_target)
+        try:
+            # Optimistic update to prevent race conditions (echo events)
+            previous_state = (
+                self._last_real_target_temp,
+                self._last_real_write_time,
+                self._last_commanded_real_target,
+                self._last_snapped_real_target,
+            )
+
+            loose_tolerance = self._loose_request_tolerance()
+            self._last_commanded_real_target = desired_real_target
+            self._last_snapped_real_target = (
+                self._resolve_snapped_target(
+                    current_real_target, desired_real_target, loose_tolerance
                 )
+                if current_real_target is not None
+                else None
+            )
 
-                step_size = self.target_temperature_step or 0
-                loose_tolerance = max(PENDING_REQUEST_TOLERANCE_MAX, step_size * 0.75)
-                self._last_commanded_real_target = desired_real_target
-                if current_real_target is not None and math.isclose(
-                    current_real_target, desired_real_target, abs_tol=loose_tolerance
-                ):
-                    self._last_snapped_real_target = current_real_target
-                else:
-                    self._last_snapped_real_target = None
+            self._last_real_target_temp = desired_real_target
+            self._last_real_write_time = time.monotonic()
 
-                self._last_real_target_temp = desired_real_target
-                self._last_real_write_time = time.monotonic()
+            await self.hass.services.async_call(
+                CLIMATE_DOMAIN,
+                SERVICE_SET_TEMPERATURE,
+                {
+                    ATTR_ENTITY_ID: self._real_entity_id,
+                    ATTR_TEMPERATURE: desired_real_target,
+                },
+                blocking=True,
+            )
+        except Exception as err:
+            # Rollback state on failure to maintain consistency
+            (
+                self._last_real_target_temp,
+                self._last_real_write_time,
+                self._last_commanded_real_target,
+                self._last_snapped_real_target,
+            ) = previous_state
+            self._remove_real_target_request(desired_real_target)
 
-                await self.hass.services.async_call(
-                    CLIMATE_DOMAIN,
-                    SERVICE_SET_TEMPERATURE,
-                    {
-                        ATTR_ENTITY_ID: self._real_entity_id,
-                        ATTR_TEMPERATURE: desired_real_target,
-                    },
-                    blocking=True,
+            if "502" in str(err) or "Bad Gateway" in str(err):
+                _LOGGER.warning(
+                    "Failed to set temperature on %s (502 Bad Gateway) - will retry on next sync",
+                    self._real_entity_id,
                 )
-            except Exception as err:
-                # Rollback state on failure to maintain consistency
-                (
-                    self._last_real_target_temp,
-                    self._last_real_write_time,
-                    self._last_commanded_real_target,
-                    self._last_snapped_real_target,
-                ) = previous_state
-                self._remove_real_target_request(desired_real_target)
-
-                if "502" in str(err) or "Bad Gateway" in str(err):
-                    _LOGGER.warning(
-                        "Failed to set temperature on %s (502 Bad Gateway) - will retry on next sync",
-                        self._real_entity_id,
-                    )
-                else:
-                    _LOGGER.error(
-                        "Error setting %s temperature to %s: %s",
-                        self._real_entity_id,
-                        desired_real_target,
-                        err,
-                    )
+            else:
+                _LOGGER.error(
+                    "Error setting %s temperature to %s: %s",
+                    self._real_entity_id,
+                    desired_real_target,
+                    err,
+                )
 
     def _evaluate_dual_target_overdrive(
         self,
-        sensor_temp: float,
+        sensor_temp: float | None,
         calculated_real_low: float | None,
         calculated_real_high: float | None,
     ) -> tuple[float, float]:
@@ -2821,6 +3229,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
         if (
             self._is_remote_sensor_controlling()
+            and sensor_temp is not None
             and self._overdrive_offset > 0
             and self._real_state
             and self.hvac_mode
@@ -2835,6 +3244,10 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             tolerance = max(self.precision or DEFAULT_PRECISION, 0.1)
             deadband = max(tolerance, self._sensor_change_threshold)
 
+            action_is_idle = real_action in OVERDRIVE_IDLE_ACTIONS
+            heating_is_active = real_action == HVACAction.HEATING
+            cooling_is_active = real_action == HVACAction.COOLING
+
             if (
                 self._virtual_target_temperature_low is not None
                 and calculated_real_low is not None
@@ -2848,14 +3261,19 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                         self._virtual_target_temperature_low - tolerance
                     )
 
-                not_heating = real_action != HVACAction.HEATING
-                if want_heat and (not_heating or self._active_overdrive_heat):
+                if want_heat and (
+                    action_is_idle
+                    or (heating_is_active and self._active_overdrive_heat)
+                ):
+                    was_active = self._active_overdrive_heat
                     self._active_overdrive_heat = True
                     overdrive_adjust_low = self._overdrive_offset
-                    _LOGGER.info(
-                        "Overdrive active (dual low): Heating required but thermostat idle. Applying +%s offset.",
-                        overdrive_adjust_low,
-                    )
+                    if not was_active:
+                        _LOGGER.info(
+                            "Overdrive active (dual low): Heating required while thermostat action is '%s'. Applying +%s offset.",
+                            real_action,
+                            overdrive_adjust_low,
+                        )
                 else:
                     self._active_overdrive_heat = False
 
@@ -2872,14 +3290,19 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                         self._virtual_target_temperature_high + tolerance
                     )
 
-                not_cooling = real_action != HVACAction.COOLING
-                if want_cool and (not_cooling or self._active_overdrive_cool):
+                if want_cool and (
+                    action_is_idle
+                    or (cooling_is_active and self._active_overdrive_cool)
+                ):
+                    was_active = self._active_overdrive_cool
                     self._active_overdrive_cool = True
                     overdrive_adjust_high = -self._overdrive_offset
-                    _LOGGER.info(
-                        "Overdrive active (dual high): Cooling required but thermostat idle. Applying %s offset.",
-                        overdrive_adjust_high,
-                    )
+                    if not was_active:
+                        _LOGGER.info(
+                            "Overdrive active (dual high): Cooling required while thermostat action is '%s'. Applying %s offset.",
+                            real_action,
+                            overdrive_adjust_high,
+                        )
                 else:
                     self._active_overdrive_cool = False
 
@@ -2890,37 +3313,36 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         return overdrive_adjust_low, overdrive_adjust_high
 
     async def _async_realign_dual_targets(
-        self, sensor_temp: float, real_current: float
+        self,
+        sensor_temp: float | None,
+        real_current: float | None,
+        trigger_source: str | None = None,
     ) -> None:
         """Handle realignment when physical thermostat is in dual setpoint mode."""
+        is_remote_controlling = self._is_remote_sensor_controlling()
+        if not is_remote_controlling:
+            calculated_real_low = self._virtual_target_temperature_low
+            calculated_real_high = self._virtual_target_temperature_high
+        else:
+            if sensor_temp is None or real_current is None:
+                return
+            delta_low = (
+                self._virtual_target_temperature_low - sensor_temp
+                if self._virtual_target_temperature_low is not None
+                else None
+            )
+            delta_high = (
+                self._virtual_target_temperature_high - sensor_temp
+                if self._virtual_target_temperature_high is not None
+                else None
+            )
 
-        delta_low = (
-            self._virtual_target_temperature_low - sensor_temp
-            if self._virtual_target_temperature_low is not None
-            else None
-        )
-        delta_high = (
-            self._virtual_target_temperature_high - sensor_temp
-            if self._virtual_target_temperature_high is not None
-            else None
-        )
-
-        if self._max_sync_offset:
-            if delta_low is not None:
-                delta_low = max(
-                    -self._max_sync_offset, min(delta_low, self._max_sync_offset)
-                )
-            if delta_high is not None:
-                delta_high = max(
-                    -self._max_sync_offset, min(delta_high, self._max_sync_offset)
-                )
-
-        calculated_real_low = (
-            real_current + delta_low if delta_low is not None else None
-        )
-        calculated_real_high = (
-            real_current + delta_high if delta_high is not None else None
-        )
+            calculated_real_low = (
+                real_current + delta_low if delta_low is not None else None
+            )
+            calculated_real_high = (
+                real_current + delta_high if delta_high is not None else None
+            )
 
         overdrive_adjust_low, overdrive_adjust_high = (
             self._evaluate_dual_target_overdrive(
@@ -2937,7 +3359,8 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             overdrive_adjust_low > 0.0
             or self._active_overdrive_heat
             or (
-                self._virtual_target_temperature_low is not None
+                sensor_temp is not None
+                and self._virtual_target_temperature_low is not None
                 and sensor_temp < self._virtual_target_temperature_low
             )
         )
@@ -2945,7 +3368,8 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             overdrive_adjust_high < 0.0
             or self._active_overdrive_cool
             or (
-                self._virtual_target_temperature_high is not None
+                sensor_temp is not None
+                and self._virtual_target_temperature_high is not None
                 and sensor_temp > self._virtual_target_temperature_high
             )
         )
@@ -2959,34 +3383,76 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             )
 
         desired_real_low = (
-            self._apply_target_constraints(
-                self._apply_safety_clamp(
-                    calculated_real_low,
-                    reference_target=self._virtual_target_temperature_low,
-                )
+            self._clamp_and_constrain_target(
+                calculated_real_low,
+                self._virtual_target_temperature_low,
             )
             if calculated_real_low is not None
             else None
         )
         desired_real_high = (
-            self._apply_target_constraints(
-                self._apply_safety_clamp(
-                    calculated_real_high,
-                    reference_target=self._virtual_target_temperature_high,
-                )
+            self._clamp_and_constrain_target(
+                calculated_real_high,
+                self._virtual_target_temperature_high,
             )
             if calculated_real_high is not None
             else None
         )
 
+        current_real_low = self._get_real_target_temperature_low()
+        current_real_high = self._get_real_target_temperature_high()
+
         if desired_real_low is not None and calculated_real_low is not None:
-            desired_real_low = self._prevent_satisfied_rounding_crossover(
-                desired_real_low, calculated_real_low, real_current, is_cooling=False
+            desired_real_low = self._apply_real_rounding_hysteresis(
+                desired_real_low,
+                calculated_real_low,
+                current_real_low,
+                trigger_source,
+                overdrive_adjust_low != 0.0,
+                self._virtual_target_temperature_low,
             )
         if desired_real_high is not None and calculated_real_high is not None:
-            desired_real_high = self._prevent_satisfied_rounding_crossover(
-                desired_real_high, calculated_real_high, real_current, is_cooling=True
+            desired_real_high = self._apply_real_rounding_hysteresis(
+                desired_real_high,
+                calculated_real_high,
+                current_real_high,
+                trigger_source,
+                overdrive_adjust_high != 0.0,
+                self._virtual_target_temperature_high,
             )
+
+        if is_remote_controlling and real_current is not None:
+            if desired_real_low is not None and calculated_real_low is not None:
+                desired_real_low = self._prevent_satisfied_rounding_crossover(
+                    desired_real_low,
+                    calculated_real_low,
+                    real_current,
+                    is_cooling=False,
+                )
+            if desired_real_high is not None and calculated_real_high is not None:
+                desired_real_high = self._prevent_satisfied_rounding_crossover(
+                    desired_real_high,
+                    calculated_real_high,
+                    real_current,
+                    is_cooling=True,
+                )
+
+        (
+            desired_real_low,
+            desired_real_high,
+            prioritize_heat,
+            prioritize_cool,
+        ) = self._apply_dual_active_cycle_guard(
+            sensor_temp,
+            real_current,
+            desired_real_low,
+            desired_real_high,
+            current_real_low,
+            current_real_high,
+            trigger_source,
+            prioritize_heat,
+            prioritize_cool,
+        )
 
         if desired_real_low is not None and desired_real_high is not None:
             desired_real_low, desired_real_high = self._enforce_min_dual_spread(
@@ -2996,71 +3462,40 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 prioritize_cool=prioritize_cool,
             )
 
-        current_real_low = self._get_real_target_temperature_low()
-        current_real_high = self._get_real_target_temperature_high()
         target_tolerance = REALIGN_TARGET_TOLERANCE
 
-        low_matches = desired_real_low is None or (
-            current_real_low is not None
-            and (
-                math.isclose(
-                    current_real_low, desired_real_low, abs_tol=target_tolerance
-                )
-                or (
-                    self._last_commanded_real_target_low is not None
-                    and self._last_snapped_real_target_low is not None
-                    and math.isclose(
-                        desired_real_low,
-                        self._last_commanded_real_target_low,
-                        abs_tol=target_tolerance,
-                    )
-                    and math.isclose(
-                        current_real_low,
-                        self._last_snapped_real_target_low,
-                        abs_tol=target_tolerance,
-                    )
-                )
-            )
+        low_matches = desired_real_low is None or self._matches_snapped_target(
+            current_real_low,
+            desired_real_low,
+            self._last_commanded_real_target_low,
+            self._last_snapped_real_target_low,
+            target_tolerance,
         )
-        high_matches = desired_real_high is None or (
-            current_real_high is not None
-            and (
-                math.isclose(
-                    current_real_high, desired_real_high, abs_tol=target_tolerance
-                )
-                or (
-                    self._last_commanded_real_target_high is not None
-                    and self._last_snapped_real_target_high is not None
-                    and math.isclose(
-                        desired_real_high,
-                        self._last_commanded_real_target_high,
-                        abs_tol=target_tolerance,
-                    )
-                    and math.isclose(
-                        current_real_high,
-                        self._last_snapped_real_target_high,
-                        abs_tol=target_tolerance,
-                    )
-                )
-            )
+        high_matches = desired_real_high is None or self._matches_snapped_target(
+            current_real_high,
+            desired_real_high,
+            self._last_commanded_real_target_high,
+            self._last_snapped_real_target_high,
+            target_tolerance,
         )
 
         if low_matches and high_matches:
             return
 
         pending_tolerance = self._pending_request_tolerance()
-        if (
+        low_covered = low_matches or (
             desired_real_low is not None
             and self._has_pending_real_target_request(
                 desired_real_low, pending_tolerance
             )
-            and (
-                desired_real_high is None
-                or self._has_pending_real_target_request(
-                    desired_real_high, pending_tolerance
-                )
+        )
+        high_covered = high_matches or (
+            desired_real_high is not None
+            and self._has_pending_real_target_request(
+                desired_real_high, pending_tolerance
             )
-        ):
+        )
+        if low_covered and high_covered:
             return
 
         payload = {ATTR_ENTITY_ID: self._real_entity_id}
@@ -3093,16 +3528,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             )
         )
         _LOGGER.info("%s %s", self.entity_id, message)
-        await self.hass.services.async_call(
-            LOGBOOK_DOMAIN,
-            LOGBOOK_SERVICE_LOG,
-            {
-                "name": self.name,
-                "entity_id": self.entity_id,
-                "message": message,
-            },
-            blocking=False,
-        )
+        await self._async_log_logbook(message)
 
         previous_state = (
             self._last_real_write_time,
@@ -3112,26 +3538,27 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             self._last_snapped_real_target_high,
         )
 
-        step_size = self.target_temperature_step or 0
-        loose_tolerance = max(PENDING_REQUEST_TOLERANCE_MAX, step_size * 0.75)
+        loose_tolerance = self._loose_request_tolerance()
 
         if desired_real_low is not None:
             self._last_commanded_real_target_low = desired_real_low
-            if current_real_low is not None and math.isclose(
-                current_real_low, desired_real_low, abs_tol=loose_tolerance
-            ):
-                self._last_snapped_real_target_low = current_real_low
-            else:
-                self._last_snapped_real_target_low = None
+            self._last_snapped_real_target_low = (
+                self._resolve_snapped_target(
+                    current_real_low, desired_real_low, loose_tolerance
+                )
+                if current_real_low is not None
+                else None
+            )
 
         if desired_real_high is not None:
             self._last_commanded_real_target_high = desired_real_high
-            if current_real_high is not None and math.isclose(
-                current_real_high, desired_real_high, abs_tol=loose_tolerance
-            ):
-                self._last_snapped_real_target_high = current_real_high
-            else:
-                self._last_snapped_real_target_high = None
+            self._last_snapped_real_target_high = (
+                self._resolve_snapped_target(
+                    current_real_high, desired_real_high, loose_tolerance
+                )
+                if current_real_high is not None
+                else None
+            )
 
         self._last_real_write_time = time.monotonic()
 
@@ -3168,11 +3595,20 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                     err,
                 )
 
+    def _cancel_cooldown_timer(self) -> None:
+        """Cancel any pending cooldown retry timer and clear its trigger source."""
+        if self._cooldown_timer_unsub:
+            self._cooldown_timer_unsub()
+            self._cooldown_timer_unsub = None
+        self._pending_cooldown_trigger_source = None
+
     @callback
     def _async_cooldown_retry(self, _now: datetime.datetime) -> None:
         """Retry the alignment after cooldown expires."""
         self._cooldown_timer_unsub = None
-        self._schedule_target_realign(retry=True)
+        pending_trigger = self._pending_cooldown_trigger_source
+        self._pending_cooldown_trigger_source = None
+        self._schedule_target_realign(retry=True, trigger_source=pending_trigger)
 
     async def _async_restore_state(self) -> None:
         last_state = await self.async_get_last_state()
@@ -3314,20 +3750,9 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             # Logbook event if this is the active remote sensor
             sensor = self._sensor_lookup.get(self._selected_sensor_name)
             if sensor and sensor.entity_id == entity_id and not sensor.is_physical:
-
-                async def _log_fallback() -> None:
-                    await self.hass.services.async_call(
-                        LOGBOOK_DOMAIN,
-                        LOGBOOK_SERVICE_LOG,
-                        {
-                            "name": self.name,
-                            "entity_id": self.entity_id,
-                            "message": f"Automatically reverted to '{self._physical_sensor_name}' because '{sensor.name}' became unavailable",
-                        },
-                        blocking=False,
-                    )
-
-                self.hass.async_create_task(_log_fallback())
+                self._schedule_logbook(
+                    f"Automatically reverted to '{self._physical_sensor_name}' because '{sensor.name}' became unavailable"
+                )
 
         elif previous is not None:
             _LOGGER.info(
@@ -3339,20 +3764,9 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             # Logbook event if this is the active remote sensor
             sensor = self._sensor_lookup.get(self._selected_sensor_name)
             if sensor and sensor.entity_id == entity_id and not sensor.is_physical:
-
-                async def _log_recovery() -> None:
-                    await self.hass.services.async_call(
-                        LOGBOOK_DOMAIN,
-                        LOGBOOK_SERVICE_LOG,
-                        {
-                            "name": self.name,
-                            "entity_id": self.entity_id,
-                            "message": f"Automatically restored '{sensor.name}' as the active sensor",
-                        },
-                        blocking=False,
-                    )
-
-                self.hass.async_create_task(_log_recovery())
+                self._schedule_logbook(
+                    f"Automatically restored '{sensor.name}' as the active sensor"
+                )
 
     def _calculate_dual_target_real_temperature(
         self,
@@ -3365,28 +3779,221 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         constrained = self._apply_target_constraints(requested_temp)
         if constrained is None:
             return None, None
-        if display_current is not None and real_current is not None:
+        is_remote_controlling = self._is_remote_sensor_controlling()
+        if not is_remote_controlling:
+            calc_real = constrained
+        elif display_current is not None and real_current is not None:
             delta = constrained - display_current
-            if self._max_sync_offset and abs(delta) > self._max_sync_offset:
-                raise ValueError(
-                    f"Requested target {constrained} requires an offset of {abs(delta)}°, "
-                    f"which exceeds max_sync_offset ({self._max_sync_offset}°)."
-                )
             calc_real = real_current + delta
         else:
             calc_real = constrained
         real_temp = self._apply_target_constraints(
             self._apply_safety_clamp(calc_real, reference_target=constrained)
         )
-        if (
-            not self._is_physical_sensor_preset_selected()
-            and real_temp is not None
-            and real_current is not None
-        ):
+        if is_remote_controlling and real_temp is not None and real_current is not None:
             real_temp = self._prevent_satisfied_rounding_crossover(
                 real_temp, calc_real, real_current, is_cooling=is_cooling
             )
         return constrained, real_temp
+
+    def _clamp_and_constrain_target(
+        self,
+        value: float | None,
+        reference_target: float | None,
+        *,
+        log_warning: bool = True,
+    ) -> float | None:
+        """Apply safety clamping and hardware target constraints to a candidate target."""
+        return self._apply_target_constraints(
+            self._apply_safety_clamp(
+                value,
+                reference_target=reference_target,
+                log_warning=log_warning,
+            )
+        )
+
+    def _apply_real_rounding_hysteresis(
+        self,
+        desired_real: float,
+        calculated_real: float,
+        current_real: float | None,
+        trigger_source: str | None,
+        overdrive_active: bool,
+        reference_target: float | None,
+    ) -> float:
+        """Keep the current setpoint when real-only jitter slightly crosses a rounding midpoint."""
+        if (
+            trigger_source != "real"
+            or overdrive_active
+            or not self._is_remote_sensor_controlling()
+            or current_real is None
+            or math.isclose(
+                desired_real, current_real, abs_tol=REALIGN_TARGET_TOLERANCE
+            )
+        ):
+            return desired_real
+
+        step = self._get_real_target_step()
+        if step <= 0:
+            return desired_real
+
+        if (
+            abs(calculated_real - current_real)
+            < (0.5 + REAL_ROUNDING_HYSTERESIS_FRACTION) * step
+        ):
+            clamped_current = self._clamp_and_constrain_target(
+                current_real,
+                reference_target,
+                log_warning=False,
+            )
+            if clamped_current is not None and math.isclose(
+                clamped_current, current_real, abs_tol=REALIGN_TARGET_TOLERANCE
+            ):
+                return current_real
+
+        return desired_real
+
+    def _apply_dual_active_cycle_guard(
+        self,
+        sensor_temp: float | None,
+        real_current: float | None,
+        desired_real_low: float | None,
+        desired_real_high: float | None,
+        current_real_low: float | None,
+        current_real_high: float | None,
+        trigger_source: str | None,
+        prioritize_heat: bool,
+        prioritize_cool: bool,
+    ) -> tuple[float | None, float | None, bool, bool]:
+        """Hold active heating/cooling setpoints in dual mode without breaking spread."""
+        if self._should_hold_active_heat_target(
+            sensor_temp,
+            self._virtual_target_temperature_low,
+            desired_real_low,
+            current_real_low,
+            trigger_source,
+            real_current,
+        ):
+            clamped_current_low = self._clamp_and_constrain_target(
+                current_real_low,
+                self._virtual_target_temperature_low,
+            )
+            if clamped_current_low is not None:
+                desired_real_low = max(desired_real_low, clamped_current_low)
+                prioritize_heat = True
+            if desired_real_high is not None and current_real_high is not None:
+                clamped_current_high = self._clamp_and_constrain_target(
+                    current_real_high,
+                    self._virtual_target_temperature_high,
+                    log_warning=False,
+                )
+                if (
+                    clamped_current_high is not None
+                    and math.isclose(
+                        clamped_current_high,
+                        current_real_high,
+                        abs_tol=REALIGN_TARGET_TOLERANCE,
+                    )
+                    and (current_real_high - desired_real_low)
+                    >= (self._get_min_dual_temp_spread() - SPREAD_TOLERANCE)
+                ):
+                    desired_real_high = current_real_high
+        elif self._should_hold_active_cool_target(
+            sensor_temp,
+            self._virtual_target_temperature_high,
+            desired_real_high,
+            current_real_high,
+            trigger_source,
+            real_current,
+        ):
+            clamped_current_high = self._clamp_and_constrain_target(
+                current_real_high,
+                self._virtual_target_temperature_high,
+            )
+            if clamped_current_high is not None:
+                desired_real_high = min(desired_real_high, clamped_current_high)
+                prioritize_cool = True
+            if desired_real_low is not None and current_real_low is not None:
+                clamped_current_low = self._clamp_and_constrain_target(
+                    current_real_low,
+                    self._virtual_target_temperature_low,
+                    log_warning=False,
+                )
+                if (
+                    clamped_current_low is not None
+                    and math.isclose(
+                        clamped_current_low,
+                        current_real_low,
+                        abs_tol=REALIGN_TARGET_TOLERANCE,
+                    )
+                    and (desired_real_high - current_real_low)
+                    >= (self._get_min_dual_temp_spread() - SPREAD_TOLERANCE)
+                ):
+                    desired_real_low = current_real_low
+
+        return desired_real_low, desired_real_high, prioritize_heat, prioritize_cool
+
+    def _should_hold_active_heat_target(
+        self,
+        sensor_temp: float | None,
+        virtual_heat_target: float | None,
+        desired_heat: float | None,
+        current_heat: float | None,
+        trigger_source: str | None,
+        real_current: float | None,
+    ) -> bool:
+        """Return True if lowering the physical heat target would risk short-cycling."""
+        if (
+            not self._is_remote_sensor_controlling()
+            or trigger_source == "preset"
+            or sensor_temp is None
+            or real_current is None
+            or self._real_state is None
+            or self._real_state.attributes.get(ATTR_HVAC_ACTION) != HVACAction.HEATING
+            or virtual_heat_target is None
+            or desired_heat is None
+            or current_heat is None
+            or desired_heat >= current_heat - REALIGN_TARGET_TOLERANCE
+        ):
+            return False
+
+        if trigger_source == "real":
+            return sensor_temp <= virtual_heat_target
+        return (
+            sensor_temp < virtual_heat_target
+            and desired_heat <= real_current + REALIGN_TARGET_TOLERANCE
+        )
+
+    def _should_hold_active_cool_target(
+        self,
+        sensor_temp: float | None,
+        virtual_cool_target: float | None,
+        desired_cool: float | None,
+        current_cool: float | None,
+        trigger_source: str | None,
+        real_current: float | None,
+        humidity_overdrive_active: bool = False,
+    ) -> bool:
+        """Return True if raising the physical cool target would risk short-cycling."""
+        if (
+            not self._is_remote_sensor_controlling()
+            or trigger_source == "preset"
+            or sensor_temp is None
+            or real_current is None
+            or self._real_state is None
+            or self._real_state.attributes.get(ATTR_HVAC_ACTION) != HVACAction.COOLING
+            or virtual_cool_target is None
+            or desired_cool is None
+            or current_cool is None
+            or desired_cool <= current_cool + REALIGN_TARGET_TOLERANCE
+        ):
+            return False
+
+        if trigger_source == "real":
+            return humidity_overdrive_active or sensor_temp >= virtual_cool_target
+        return (
+            humidity_overdrive_active or sensor_temp > virtual_cool_target
+        ) and desired_cool >= real_current - REALIGN_TARGET_TOLERANCE
 
     def _prevent_satisfied_rounding_crossover(
         self,
@@ -3536,6 +4143,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         self,
         calculated_target: float | None,
         reference_target: float | None = None,
+        log_warning: bool = True,
     ) -> float | None:
         """Apply user-configured safety limits, max_sync_offset, falling back to physical thermostat limits."""
         if calculated_target is None:
@@ -3601,7 +4209,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             clamp_reason = "max"
             limit_value = effective_max
 
-        if clamped:
+        if clamped and log_warning:
             unit = self.native_temperature_unit or ""
             limit_source = (
                 "max_sync_offset"
@@ -3722,16 +4330,7 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
             context_text,
         )
         _LOGGER.info("%s %s", self.entity_id, message)
-        await self.hass.services.async_call(
-            LOGBOOK_DOMAIN,
-            LOGBOOK_SERVICE_LOG,
-            {
-                "name": self.name,
-                "entity_id": self.entity_id,
-                "message": message,
-            },
-            blocking=False,
-        )
+        await self._async_log_logbook(message)
 
     def _format_log_temperature(self, value: float | None) -> str | None:
         rounded = self._round_log_temperature_value(value)
