@@ -813,3 +813,76 @@ async def test_unavailable_remote_sensor_fallback_passthrough_without_real_curre
     assert calls[0].args[2]["target_temp_high"] == 74.0
     assert dual_proxy.target_temperature_low == 68.0
     assert dual_proxy.target_temperature_high == 74.0
+
+
+@pytest.mark.parametrize(
+    ("selected_sensor", "remote_temp"),
+    [("Physical", "70.0"), ("Sensor 1", "unavailable")],
+)
+@pytest.mark.asyncio
+async def test_realignment_passthrough_when_current_temperature_missing(
+    hass, selected_sensor, remote_temp
+):
+    """Realignment passes single and dual targets through on physical/fallback when current_temperature is None."""
+    single_proxy = create_proxy(
+        hass, max_sync_offset=10.0, real_min_temp=45.0, real_max_temp=90.0
+    )
+    _configure_real_state(
+        hass,
+        single_proxy,
+        HVACMode.HEAT,
+        {
+            "current_temperature": None,
+            "temperature": 68.0,
+            "target_temp_step": 1.0,
+            "min_temp": 45.0,
+            "max_temp": 90.0,
+            "supported_features": (
+                ClimateEntityFeature.TARGET_TEMPERATURE
+                | ClimateEntityFeature.PRESET_MODE
+            ),
+        },
+        selected_sensor=selected_sensor,
+        remote_temp=remote_temp,
+    )
+    single_proxy._virtual_target_temperature = 74.0
+
+    await single_proxy._async_realign_real_target_from_sensor(trigger_source="preset")
+
+    calls = _climate_set_calls(hass)
+    assert len(calls) == 1
+    assert calls[0].args[2]["temperature"] == 74.0
+
+    hass.services.async_call.reset_mock()
+
+    dual_proxy = create_proxy(
+        hass, max_sync_offset=10.0, real_min_temp=45.0, real_max_temp=90.0
+    )
+    _configure_real_state(
+        hass,
+        dual_proxy,
+        HVACMode.HEAT_COOL,
+        {
+            "current_temperature": None,
+            "target_temp_low": 66.0,
+            "target_temp_high": 72.0,
+            "target_temp_step": 1.0,
+            "min_temp": 45.0,
+            "max_temp": 90.0,
+            "supported_features": (
+                ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
+                | ClimateEntityFeature.PRESET_MODE
+            ),
+        },
+        selected_sensor=selected_sensor,
+        remote_temp=remote_temp,
+    )
+    dual_proxy._virtual_target_temperature_low = 68.0
+    dual_proxy._virtual_target_temperature_high = 74.0
+
+    await dual_proxy._async_realign_real_target_from_sensor(trigger_source="preset")
+
+    calls = _climate_set_calls(hass)
+    assert len(calls) == 1
+    assert calls[0].args[2]["target_temp_low"] == 68.0
+    assert calls[0].args[2]["target_temp_high"] == 74.0

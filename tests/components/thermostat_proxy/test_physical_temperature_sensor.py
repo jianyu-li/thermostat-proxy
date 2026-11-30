@@ -257,3 +257,48 @@ async def test_options_rejects_remote_sensor_as_physical_temperature_sensor(hass
     )
     assert result["type"] == FlowResultType.FORM
     assert result["errors"] == {"base": "duplicate_sensor_entity"}
+
+
+@pytest.mark.parametrize("bad_temp", ["32.0", "40.0"])
+@pytest.mark.asyncio
+async def test_uninitialized_physical_temperature_sensor_falls_back(hass, bad_temp):
+    """Uninitialized or below-min physical temperature sensor falls back cleanly."""
+    proxy = create_proxy(hass)
+    proxy._min_temp = 50.0
+    hass.states.async_set("sensor.physical", bad_temp, {"unit_of_measurement": "°F"})
+
+    assert proxy._get_real_current_temperature() == 71.0
+    assert proxy._entity_health.get("sensor.physical") is False
+    assert proxy._entity_health.get("climate.real") is True
+
+
+@pytest.mark.asyncio
+async def test_physical_temperature_event_updates_health_and_precision_immediately(
+    hass,
+):
+    """Physical temperature sensor event updates health/precision before state write."""
+    proxy = create_proxy(hass)
+    proxy._real_state = State(
+        "climate.real",
+        HVACMode.HEAT,
+        {
+            "current_temperature": 71.0,
+            "temperature": 70.0,
+            "temperature_unit": "°F",
+            "target_temp_step": 1.0,
+        },
+    )
+    proxy._update_real_temperature_limits()
+    proxy._selected_sensor_name = "Physical"
+    hass.states.async_set("sensor.physical", "70.52", {"unit_of_measurement": "°F"})
+    proxy._get_real_current_temperature()
+    assert proxy._entity_health.get("sensor.physical") is True
+    assert proxy.precision == 0.1
+
+    await proxy._async_subscribe_to_states()
+    hass.states.async_set("sensor.physical", "unavailable")
+    await hass.async_block_till_done()
+
+    assert proxy._entity_health.get("sensor.physical") is False
+    assert proxy.precision == 1.0
+    await proxy.async_will_remove_from_hass()
