@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import contextlib
 from dataclasses import dataclass
 import datetime
@@ -63,7 +63,7 @@ from homeassistant.core import (
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 from homeassistant.util.unit_conversion import TemperatureConverter
 
@@ -327,6 +327,67 @@ class SensorConfig:
     is_physical: bool = False
 
 
+@dataclass
+class ThermostatProxyExtraStoredData(ExtraStoredData):
+    """Extra stored data persisted independently of entity availability."""
+
+    virtual_target_temperature: float | None = None
+    virtual_target_temperature_low: float | None = None
+    virtual_target_temperature_high: float | None = None
+    selected_sensor_name: str | None = None
+    virtual_target_humidity: int | None = None
+    last_real_target_temp: float | None = None
+    last_real_target_temp_low: float | None = None
+    last_real_target_temp_high: float | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dict of extra stored data."""
+        return {
+            "virtual_target_temperature": self.virtual_target_temperature,
+            "virtual_target_temperature_low": self.virtual_target_temperature_low,
+            "virtual_target_temperature_high": self.virtual_target_temperature_high,
+            "selected_sensor_name": self.selected_sensor_name,
+            "virtual_target_humidity": self.virtual_target_humidity,
+            "last_real_target_temp": self.last_real_target_temp,
+            "last_real_target_temp_low": self.last_real_target_temp_low,
+            "last_real_target_temp_high": self.last_real_target_temp_high,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> ThermostatProxyExtraStoredData:
+        """Build validated extra stored data from a mapping."""
+        if not isinstance(data, Mapping):
+            return cls()
+        raw_sensor = data.get("selected_sensor_name")
+        raw_humidity = data.get("virtual_target_humidity")
+        humidity: int | None = None
+        if raw_humidity is not None and not isinstance(raw_humidity, bool):
+            with contextlib.suppress(ValueError, TypeError):
+                humidity = int(raw_humidity)
+        return cls(
+            virtual_target_temperature=_coerce_temperature(
+                data.get("virtual_target_temperature")
+            ),
+            virtual_target_temperature_low=_coerce_temperature(
+                data.get("virtual_target_temperature_low")
+            ),
+            virtual_target_temperature_high=_coerce_temperature(
+                data.get("virtual_target_temperature_high")
+            ),
+            selected_sensor_name=raw_sensor if isinstance(raw_sensor, str) else None,
+            virtual_target_humidity=humidity,
+            last_real_target_temp=_coerce_temperature(
+                data.get("last_real_target_temp")
+            ),
+            last_real_target_temp_low=_coerce_temperature(
+                data.get("last_real_target_temp_low")
+            ),
+            last_real_target_temp_high=_coerce_temperature(
+                data.get("last_real_target_temp_high")
+            ),
+        )
+
+
 class CustomThermostatEntity(RestoreEntity, ClimateEntity):
     """Thermostat proxy that can borrow any temperature sensor."""
 
@@ -463,9 +524,10 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         """Finish setup when entity is added."""
 
         await super().async_added_to_hass()
-        await self._async_restore_state()
         self._real_state = self.hass.states.get(self._real_entity_id)
         self._update_real_temperature_limits()
+        self._temperature_unit = self._discover_temperature_unit()
+        await self._async_restore_state()
         for sensor in self._sensors:
             if sensor.is_physical:
                 continue
@@ -482,7 +544,6 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 self._sensor_humidity_states[sensor.humidity_entity_id] = (
                     self.hass.states.get(sensor.humidity_entity_id)
                 )
-        self._temperature_unit = self._discover_temperature_unit()
         if self._physical_temperature_sensor_entity_id:
             phys_state = self.hass.states.get(
                 self._physical_temperature_sensor_entity_id
@@ -491,12 +552,12 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
                 self._infer_sensor_precision(phys_state)
             )
             self._get_real_current_temperature()
-        if self._last_real_target_temp is None:
-            self._last_real_target_temp = self._get_real_target_temperature()
-        if self._last_real_target_temp_low is None:
-            self._last_real_target_temp_low = self._get_real_target_temperature_low()
-        if self._last_real_target_temp_high is None:
-            self._last_real_target_temp_high = self._get_real_target_temperature_high()
+        if (live_real_target := self._get_real_target_temperature()) is not None:
+            self._last_real_target_temp = live_real_target
+        if (live_real_low := self._get_real_target_temperature_low()) is not None:
+            self._last_real_target_temp_low = live_real_low
+        if (live_real_high := self._get_real_target_temperature_high()) is not None:
+            self._last_real_target_temp_high = live_real_high
 
         if self._virtual_target_temperature is None:
             seed_temp = self._get_real_target_temperature()
@@ -3610,54 +3671,115 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
         self._pending_cooldown_trigger_source = None
         self._schedule_target_realign(retry=True, trigger_source=pending_trigger)
 
+    @property
+    def extra_restore_state_data(self) -> ThermostatProxyExtraStoredData:
+        """Return entity-specific state data to persist across restarts and reloads."""
+        return ThermostatProxyExtraStoredData(
+            virtual_target_temperature=self._virtual_target_temperature,
+            virtual_target_temperature_low=self._virtual_target_temperature_low,
+            virtual_target_temperature_high=self._virtual_target_temperature_high,
+            selected_sensor_name=self._selected_sensor_name,
+            virtual_target_humidity=self._virtual_target_humidity,
+            last_real_target_temp=self._last_real_target_temp,
+            last_real_target_temp_low=self._last_real_target_temp_low,
+            last_real_target_temp_high=self._last_real_target_temp_high,
+        )
+
+    def _apply_restored_target_constraints(self, value: float | None) -> float | None:
+        """Constrain a restored target without losing precision when real limits are unknown."""
+        if value is None:
+            return None
+        if self.available:
+            return self._apply_target_constraints(value)
+        result = value
+        if self._user_min_temp is not None:
+            result = max(result, self._user_min_temp)
+        if self._user_max_temp is not None:
+            result = min(result, self._user_max_temp)
+        return result
+
     async def _async_restore_state(self) -> None:
         last_state = await self.async_get_last_state()
-        if not last_state:
+        last_extra_data = await self.async_get_last_extra_data()
+        raw_extra = last_extra_data.as_dict() if last_extra_data is not None else None
+        if not last_state and not isinstance(raw_extra, Mapping):
             return
 
-        restored_sensor = last_state.attributes.get(ATTR_ACTIVE_SENSOR)
-        if self._use_last_active_sensor and restored_sensor in self._sensor_lookup:
+        extra = ThermostatProxyExtraStoredData.from_dict(raw_extra)
+        state_attrs = last_state.attributes if last_state else {}
+
+        restored_sensor: str | None = None
+        if (
+            isinstance(extra.selected_sensor_name, str)
+            and extra.selected_sensor_name in self._sensor_lookup
+        ):
+            restored_sensor = extra.selected_sensor_name
+        else:
+            attr_sensor = state_attrs.get(ATTR_ACTIVE_SENSOR)
+            if isinstance(attr_sensor, str) and attr_sensor in self._sensor_lookup:
+                restored_sensor = attr_sensor
+
+        if self._use_last_active_sensor and restored_sensor is not None:
             self._selected_sensor_name = restored_sensor
         elif self._configured_default_sensor:
             self._selected_sensor_name = self._configured_default_sensor
-        elif restored_sensor in self._sensor_lookup:
+        elif restored_sensor is not None:
             self._selected_sensor_name = restored_sensor
 
-        restored_virtual = _coerce_temperature(
-            last_state.attributes.get(ATTR_TEMPERATURE)
+        restored_virtual = (
+            extra.virtual_target_temperature
+            if extra.virtual_target_temperature is not None
+            else _coerce_temperature(state_attrs.get(ATTR_TEMPERATURE))
         )
         if restored_virtual is not None:
-            self._virtual_target_temperature = self._apply_target_constraints(
+            self._virtual_target_temperature = self._apply_restored_target_constraints(
                 restored_virtual
             )
 
-        restored_virtual_low = _coerce_temperature(
-            last_state.attributes.get(ATTR_TARGET_TEMP_LOW)
+        restored_virtual_low = (
+            extra.virtual_target_temperature_low
+            if extra.virtual_target_temperature_low is not None
+            else _coerce_temperature(state_attrs.get(ATTR_TARGET_TEMP_LOW))
         )
         if restored_virtual_low is not None:
-            self._virtual_target_temperature_low = self._apply_target_constraints(
-                restored_virtual_low
+            self._virtual_target_temperature_low = (
+                self._apply_restored_target_constraints(restored_virtual_low)
             )
 
-        restored_virtual_high = _coerce_temperature(
-            last_state.attributes.get(ATTR_TARGET_TEMP_HIGH)
+        restored_virtual_high = (
+            extra.virtual_target_temperature_high
+            if extra.virtual_target_temperature_high is not None
+            else _coerce_temperature(state_attrs.get(ATTR_TARGET_TEMP_HIGH))
         )
         if restored_virtual_high is not None:
-            self._virtual_target_temperature_high = self._apply_target_constraints(
-                restored_virtual_high
+            self._virtual_target_temperature_high = (
+                self._apply_restored_target_constraints(restored_virtual_high)
             )
 
-        restored_real = _coerce_temperature(
-            last_state.attributes.get(ATTR_REAL_TARGET_TEMPERATURE)
+        restored_real = (
+            extra.last_real_target_temp
+            if extra.last_real_target_temp is not None
+            else _coerce_temperature(state_attrs.get(ATTR_REAL_TARGET_TEMPERATURE))
         )
         if restored_real is not None:
             self._last_real_target_temp = restored_real
+        if extra.last_real_target_temp_low is not None:
+            self._last_real_target_temp_low = extra.last_real_target_temp_low
+        if extra.last_real_target_temp_high is not None:
+            self._last_real_target_temp_high = extra.last_real_target_temp_high
 
-        restored_humidity = last_state.attributes.get(ATTR_HUMIDITY)
+        restored_humidity: int | None = extra.virtual_target_humidity
+        if restored_humidity is None:
+            attr_humidity = state_attrs.get(ATTR_HUMIDITY)
+            if attr_humidity is not None and not isinstance(attr_humidity, bool):
+                with contextlib.suppress(ValueError, TypeError):
+                    restored_humidity = int(attr_humidity)
         if restored_humidity is not None:
-            with contextlib.suppress(ValueError, TypeError):
-                self._virtual_target_humidity = int(restored_humidity)
-        if self._virtual_target_humidity is None:
+            self._virtual_target_humidity = max(
+                self.min_humidity,
+                min(self.max_humidity, restored_humidity),
+            )
+        elif self._virtual_target_humidity is None:
             self._virtual_target_humidity = self._default_target_humidity
 
     def _update_real_temperature_limits(self) -> None:
@@ -4467,13 +4589,13 @@ class CustomThermostatEntity(RestoreEntity, ClimateEntity):
 
 
 def _coerce_temperature(value: Any) -> float | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if math.isnan(number):
+    if not math.isfinite(number):
         return None
     return number
 
